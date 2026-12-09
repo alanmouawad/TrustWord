@@ -1,0 +1,2401 @@
+"""
+TrustWord - PDF to Word converter (desktop app).
+
+v3.0 "Smart Rebuild" engine: real Word tables, minimal pictures.
+
+Instead of putting a full-page picture behind the text (v2), every page is
+rebuilt from native Word objects:
+
+  * TABLES      -> real Word tables (merged cells supported), positioned exactly.
+                   Digital PDFs: found with PyMuPDF. Scans: ruled lines are
+                   detected with OpenCV and the OCR text is poured into the cells.
+  * TEXT        -> real, editable text frames at the original coordinates
+                   (Arabic RTL supported).
+  * RULES       -> horizontal / vertical lines become paragraph borders.
+  * PICTURES    -> only where something cannot be text: handwriting, stamps,
+                   signatures, logos, photos, vector drawings. Each one is a small
+                   cropped picture (transparent PNG for handwriting/drawings,
+                   JPEG for photos), never a full page.
+
+Handwriting is detected as "ink that OCR did not recognise with enough
+confidence" and is kept as pixels instead of being turned into gibberish.
+"""
+from __future__ import annotations
+
+import functools
+import io
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import tkinter as tk
+import unicodedata
+from dataclasses import dataclass, field
+from logging.handlers import RotatingFileHandler
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+import numpy as np
+import pymupdf
+import pytesseract
+from docx import Document
+from docx.enum.section import WD_SECTION
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.ns import nsdecls, qn
+from docx.shared import Emu, Inches, Pt
+from pdf2docx import Converter
+from PIL import Image, ImageFont, ImageFilter, ImageOps
+
+try:  # OpenCV is installed together with pdf2docx
+    import cv2
+except ImportError:  # pragma: no cover
+    cv2 = None
+
+APP_NAME = "TrustWord"
+APP_VERSION = "3.0.0"
+APP_TITLE = f"{APP_NAME} v{APP_VERSION} — PDF to Word Converter"
+
+# --------------------------------------------------------------------------- #
+# Logging
+# --------------------------------------------------------------------------- #
+
+
+def _get_log_dir() -> str:
+    """Return a writable log directory for the current user."""
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    log_dir = os.path.join(base, APP_NAME, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    return log_dir
+
+
+def _setup_logger() -> logging.Logger:
+    """Configure console and rotating file logging without duplicating handlers."""
+    log = logging.getLogger(APP_NAME)
+    if log.handlers:
+        return log
+
+    log.setLevel(logging.INFO)
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(threadName)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    log.addHandler(stream_handler)
+
+    try:
+        log_file = os.path.join(_get_log_dir(), "trustword.log")
+        file_handler = RotatingFileHandler(
+            log_file, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        log.addHandler(file_handler)
+    except OSError:
+        pass
+
+    return log
+
+
+logger = _setup_logger()
+
+# --------------------------------------------------------------------------- #
+# Configuration
+# --------------------------------------------------------------------------- #
+
+MODE_AUTO = "Auto (Smart Rebuild)"
+MODE_SMART_DIGITAL = "Smart Rebuild - Digital PDF"
+MODE_SMART_SCAN = "Smart Rebuild - Scan / Handwriting"
+MODE_FLOW = "Editable Flow"
+MODE_OCR_TEXT = "OCR Text Only"
+ALL_MODES = [MODE_AUTO, MODE_SMART_DIGITAL, MODE_SMART_SCAN, MODE_FLOW, MODE_OCR_TEXT]
+
+_MODE_ALIASES = {
+    "Auto": MODE_AUTO,
+    "Digital Layout": MODE_FLOW,
+    "OCR Scan": MODE_OCR_TEXT,
+    "Auto (Exact Look)": MODE_AUTO,
+    "Exact Look - Digital PDF": MODE_SMART_DIGITAL,
+    "Exact Look - Scan / Handwriting": MODE_SMART_SCAN,
+}
+
+HANDWRITING_KEEP = "Keep handwriting as image (recommended)"
+HANDWRITING_RECOGNIZE = "Recognize everything (may misread)"
+_HANDWRITING_CONF = {HANDWRITING_KEEP: 60, HANDWRITING_RECOGNIZE: 0}
+
+
+@dataclass
+class ConversionConfig:
+    pdf_path: str
+    output_docx: str
+    mode: str = MODE_AUTO
+    ocr_lang: str = "ara+eng"
+    dpi: int = 300
+    page_spec: str = ""      # Empty = all pages; e.g. "1-2, 4"
+    min_conf: int = 60       # OCR words below this confidence stay as pictures (handwriting)
+
+
+# --------------------------------------------------------------------------- #
+# Tesseract helpers
+# --------------------------------------------------------------------------- #
+
+
+def _candidate_search_bases() -> list[str]:
+    """Return directories to search for a bundled Tesseract runtime."""
+    bases: list[str] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        bases.append(exe_dir)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass and os.path.abspath(meipass) not in bases:
+            bases.append(os.path.abspath(meipass))
+    else:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        bases.append(script_dir)
+    return bases
+
+
+def configure_tesseract() -> tuple[str | None, str | None]:
+    """
+    Locate tesseract(.exe) and its tessdata directory, setting both
+    pytesseract.tesseract_cmd and TESSDATA_PREFIX when found.
+    """
+    tesseract_exe: str | None = None
+    tessdata_dir: str | None = None
+
+    for base in _candidate_search_bases():
+        for folder_name in ("tesseract", "Tesseract-OCR"):
+            for exe_name in ("tesseract.exe", "tesseract"):
+                candidate_exe = os.path.join(base, folder_name, exe_name)
+                if os.path.isfile(candidate_exe):
+                    tesseract_exe = candidate_exe
+                    candidate_tessdata = os.path.join(base, folder_name, "tessdata")
+                    if os.path.isdir(candidate_tessdata):
+                        tessdata_dir = candidate_tessdata
+                    break
+            if tesseract_exe:
+                break
+        if tesseract_exe:
+            break
+
+    if not tesseract_exe:
+        found = shutil.which("tesseract")
+        if not found:
+            candidates = [
+                r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+                r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+                os.path.expandvars(r"%LOCALAPPDATA%\Programs\Tesseract-OCR\tesseract.exe"),
+            ]
+            for path in candidates:
+                if os.path.isfile(path):
+                    found = path
+                    break
+        tesseract_exe = found
+
+    if tesseract_exe:
+        pytesseract.pytesseract.tesseract_cmd = tesseract_exe
+        if not tessdata_dir:
+            inferred_tessdata = os.path.join(os.path.dirname(tesseract_exe), "tessdata")
+            if os.path.isdir(inferred_tessdata):
+                tessdata_dir = inferred_tessdata
+        if tessdata_dir:
+            os.environ["TESSDATA_PREFIX"] = tessdata_dir
+
+    return tesseract_exe, tessdata_dir
+
+
+def get_available_languages(tesseract_exe: str, tessdata_dir: str | None) -> list[str]:
+    """Return installed Tesseract language codes using the configured binary and TESSDATA_PREFIX."""
+    env = os.environ.copy()
+    if tessdata_dir:
+        env["TESSDATA_PREFIX"] = tessdata_dir
+
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    res = subprocess.run(
+        [tesseract_exe, "--list-langs"],
+        capture_output=True, text=True, timeout=15, env=env, creationflags=creationflags,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or "Failed to read installed languages from Tesseract.")
+
+    langs: list[str] = []
+    for line in res.stdout.splitlines()[1:]:
+        lang = line.strip()
+        if lang:
+            langs.append(lang)
+    return langs
+
+
+def resolve_ocr_lang(requested_lang: str, available_langs: list[str]) -> str:
+    """Pick available language codes so OCR does not fail if one pack is missing."""
+    parts = [p.strip() for p in requested_lang.split("+") if p.strip()]
+    supported = [p for p in parts if p in available_langs]
+    if supported:
+        return "+".join(supported)
+    if "eng" in available_langs:
+        return "eng"
+    if available_langs:
+        return available_langs[0]
+    raise RuntimeError("No .traineddata language files were found in tessdata.")
+
+
+def parse_page_indices(page_spec: str, page_count: int) -> list[int]:
+    """Parse 1-based page specification (e.g. '1-3, 5') into sorted 0-based indices."""
+    cleaned = page_spec.strip()
+    if not cleaned:
+        return list(range(page_count))
+
+    indices: set[int] = set()
+    for token in cleaned.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            try:
+                start = int(bounds[0].strip())
+                end = int(bounds[1].strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid page range: '{part}'") from exc
+            if start < 1 or end < start or end > page_count:
+                raise ValueError(f"Page range '{part}' is out of bounds (1..{page_count}).")
+            for p in range(start, end + 1):
+                indices.add(p - 1)
+        else:
+            try:
+                page_num = int(part)
+            except ValueError as exc:
+                raise ValueError(f"Invalid page number: '{part}'") from exc
+            if page_num < 1 or page_num > page_count:
+                raise ValueError(f"Page {page_num} is out of bounds (1..{page_count}).")
+            indices.add(page_num - 1)
+
+    if not indices:
+        raise ValueError("No valid pages selected.")
+    return sorted(indices)
+
+
+# --------------------------------------------------------------------------- #
+# Small text utilities
+# --------------------------------------------------------------------------- #
+
+_ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
+_ARABIC_PRES_RE = re.compile(r"[\uFB50-\uFDFF\uFE70-\uFEFF]")
+_XML_BAD_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_LIGATURES = {
+    "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl",
+    "\ufb03": "ffi", "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st",
+}
+
+
+def _contains_arabic(text: str) -> bool:
+    """Return True when text contains Arabic script characters."""
+    return bool(_ARABIC_RE.search(text))
+
+
+def _arabic_ratio(text: str) -> float:
+    """Share of alphabetic characters that are Arabic script."""
+    letters = [c for c in text if c.isalpha()]
+    if not letters:
+        return 0.0
+    return sum(1 for c in letters if _ARABIC_RE.match(c)) / len(letters)
+
+
+def _clean_xml_text(text: str) -> str:
+    text = text.replace("\t", " ").replace("\r", "").replace("\n", " ")
+    return _XML_BAD_RE.sub("", text)
+
+
+def _fix_ligatures(text: str) -> str:
+    for lig, repl in _LIGATURES.items():
+        if lig in text:
+            text = text.replace(lig, repl)
+    return text
+
+
+def _rtl_word_order(words: list[str]) -> list[str]:
+    """
+    Turn words listed in visual left->right order into logical (reading) order
+    for a right-to-left line, keeping runs of Latin/number words in their
+    natural left->right order.
+    """
+    seq = list(reversed(words))
+    out: list[str] = []
+    i = 0
+    while i < len(seq):
+        if _contains_arabic(seq[i]):
+            out.append(seq[i])
+            i += 1
+            continue
+        j = i
+        while j < len(seq) and not _contains_arabic(seq[j]):
+            j += 1
+        out.extend(reversed(seq[i:j]))
+        i = j
+    return out
+
+
+def _logical_from_visual(text: str) -> str:
+    """
+    Some PDFs store Arabic in visual order using presentation forms
+    (U+FB50-FDFF / U+FE70-FEFF). Convert such a string back to logical order so
+    that Word's bidi engine renders it correctly.
+    """
+    if not _ARABIC_PRES_RE.search(text):
+        return text
+    norm = unicodedata.normalize("NFKC", text)
+    tokens = [t[::-1] if _contains_arabic(t) else t for t in norm.split(" ")]
+    return " ".join(_rtl_word_order(tokens))
+
+
+# --------------------------------------------------------------------------- #
+# Fonts
+# --------------------------------------------------------------------------- #
+
+_FONT_ALIASES = {
+    "helvetica": "Arial", "arial": "Arial", "arialnarrow": "Arial Narrow",
+    "timesnewroman": "Times New Roman", "times": "Times New Roman",
+    "timesroman": "Times New Roman", "couriernew": "Courier New",
+    "courier": "Courier New", "calibri": "Calibri", "cambria": "Cambria",
+    "tahoma": "Tahoma", "verdana": "Verdana", "segoeui": "Segoe UI",
+    "georgia": "Georgia", "trebuchetms": "Trebuchet MS", "symbol": "Symbol",
+    "traditionalarabic": "Traditional Arabic", "simplifiedarabic": "Simplified Arabic",
+    "sakkalmajalla": "Sakkal Majalla", "arabictypesetting": "Arabic Typesetting",
+}
+_STYLE_TOKENS = ("bolditalic", "boldoblique", "semibold", "bold", "italic", "oblique",
+                 "regular", "light", "medium", "black", "psmt", "ps", "mt")
+_ARABIC_CAPABLE = {"Arial", "Times New Roman", "Tahoma", "Segoe UI", "Calibri", "Verdana",
+                   "Traditional Arabic", "Simplified Arabic", "Sakkal Majalla",
+                   "Arabic Typesetting", "Courier New", "Cambria"}
+
+
+def _map_font(raw_name: str, arabic: bool = False) -> str:
+    """Map a PDF font name (e.g. 'ABCDEF+Arial-BoldMT') to a Word font family."""
+    name = (raw_name or "").split("+")[-1]
+    key = re.sub(r"[^a-z]", "", name.lower())
+    for token in _STYLE_TOKENS:
+        key = key.replace(token, "")
+    family = _FONT_ALIASES.get(key)
+    if not family:
+        base = re.split(r"[-,]", name)[0]
+        base = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", base).strip()
+        family = base or "Arial"
+    if arabic and family not in _ARABIC_CAPABLE:
+        family = "Arial"
+    return family
+
+
+_FONT_FAMILIES = {
+    "arial": ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"],
+    "times": ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"],
+    "cour": ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"],
+    "calibri": ["calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"],
+    "tahoma": ["tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf"],
+    "verdana": ["verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"],
+    "segoe": ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"],
+}
+_LIBERATION = {"arial": "LiberationSans", "times": "LiberationSerif", "cour": "LiberationMono"}
+_LIB_STYLE = ["-Regular", "-Bold", "-Italic", "-BoldItalic"]
+
+
+def _font_family_key(font_name: str) -> str:
+    low = font_name.lower()
+    if "times" in low or "serif" in low or "cambria" in low or "georgia" in low:
+        return "times"
+    if "cour" in low or "mono" in low:
+        return "cour"
+    for key in ("calibri", "tahoma", "verdana", "segoe"):
+        if key in low:
+            return key
+    return "arial"
+
+
+@functools.lru_cache(maxsize=64)
+def _load_measure_font(family: str, style_idx: int):
+    candidates = [_FONT_FAMILIES[family][style_idx]]
+    if family in _LIBERATION:
+        candidates.append(_LIBERATION[family] + _LIB_STYLE[style_idx] + ".ttf")
+    candidates += ["LiberationSans" + _LIB_STYLE[style_idx] + ".ttf", "DejaVuSans.ttf"]
+    for cand in candidates:
+        try:
+            return ImageFont.truetype(cand, 200)
+        except OSError:
+            continue
+    return None
+
+
+def _measure_text_pt(text: str, font_name: str, size_pt: float, bold: bool, italic: bool) -> float | None:
+    """Width of Latin text in points when set in the given font, or None if unmeasurable."""
+    if not text or _contains_arabic(text):
+        return None
+    family = _font_family_key(font_name)
+    style_idx = (1 if bold else 0) + (2 if italic else 0)
+    font = _load_measure_font(family, style_idx)
+    if font is None:
+        return None
+    try:
+        return float(font.getlength(text)) / 200.0 * size_pt
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# Page model (what the Word writer consumes)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class RunSpec:
+    text: str
+    font: str = "Arial"
+    size: float = 11.0
+    bold: bool = False
+    italic: bool = False
+    color: str = "000000"
+    spacing: int = 0            # character spacing in twentieths of a point
+
+
+@dataclass
+class TextSeg:
+    """One single-line piece of editable text with its page position (PDF points)."""
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    runs: list[RunSpec] = field(default_factory=list)
+    rtl: bool = False
+    baseline: float | None = None
+
+
+@dataclass
+class ParaSpec:
+    runs: list[RunSpec]
+    rtl: bool = False
+    align: str | None = None    # None | "center" | "right"
+
+
+@dataclass
+class CellSpec:
+    r0: int
+    c0: int
+    rs: int
+    cs: int
+    rect: tuple[float, float, float, float]
+    segs: list[TextSeg] = field(default_factory=list)
+    paras: list[ParaSpec] = field(default_factory=list)
+
+
+@dataclass
+class TableSpec:
+    x: float
+    y: float
+    col_widths: list[float]
+    row_heights: list[float]
+    cells: list[CellSpec]
+    border_pt: float = 0.5
+    border_color: str = "000000"
+
+
+@dataclass
+class PictureSpec:
+    x: float
+    y: float
+    w: float
+    h: float
+    data: bytes
+    ext: str
+
+
+@dataclass
+class RuleSpec:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    width: float = 0.5
+    color: str = "000000"
+
+
+@dataclass
+class PageModel:
+    width: float                 # points
+    height: float                # points
+    segs: list[TextSeg] = field(default_factory=list)
+    tables: list[TableSpec] = field(default_factory=list)
+    pictures: list[PictureSpec] = field(default_factory=list)
+    rules: list[RuleSpec] = field(default_factory=list)
+
+
+def _apply_width_fit(seg: TextSeg) -> None:
+    """
+    Use character spacing so the text, set in the substitute font, spans the same
+    width as in the original. Never applied to Arabic (letters must stay joined).
+    """
+    if not seg.runs or any(_contains_arabic(r.text) for r in seg.runs):
+        return
+    measured = 0.0
+    for r in seg.runs:
+        w = _measure_text_pt(r.text, r.font, r.size, r.bold, r.italic)
+        if w is None:
+            return
+        measured += w
+    target = seg.x1 - seg.x0
+    if target <= 0 or measured <= 0:
+        return
+    if abs(target - measured) / target < 0.02:
+        return
+    total_chars = sum(len(r.text) for r in seg.runs)
+    delta = (target - measured) / max(total_chars - 1, 1)
+    size = max(r.size for r in seg.runs)
+    delta = max(-0.12 * size, min(0.35 * size, delta))
+    spacing = int(round(delta * 20))
+    for r in seg.runs:
+        r.spacing = spacing
+
+
+# --------------------------------------------------------------------------- #
+# Table construction (shared by digital PDFs and scans)
+# --------------------------------------------------------------------------- #
+
+
+def _cluster_values(values: list[float], tol: float) -> list[float]:
+    groups: list[list[float]] = []
+    for v in sorted(values):
+        if groups and v - groups[-1][-1] <= tol:
+            groups[-1].append(v)
+        else:
+            groups.append([v])
+    return [sum(g) / len(g) for g in groups]
+
+
+def _nearest_index(reps: list[float], value: float) -> int:
+    return min(range(len(reps)), key=lambda i: abs(reps[i] - value))
+
+
+def _segs_to_paras(segs: list[TextSeg], rect: tuple[float, float, float, float]) -> list[ParaSpec]:
+    """Group text segments of one table cell into paragraphs (one per visual line)."""
+    lines: list[dict] = []
+    for s in sorted(segs, key=lambda s: (s.y0, s.x0)):
+        cy = (s.y0 + s.y1) / 2.0
+        h = max(s.y1 - s.y0, 1.0)
+        for ln in lines:
+            if abs(ln["cy"] - cy) < 0.6 * min(h, ln["h"]):
+                ln["segs"].append(s)
+                break
+        else:
+            lines.append({"cy": cy, "h": h, "segs": [s]})
+    lines.sort(key=lambda ln: ln["cy"])
+
+    paras: list[ParaSpec] = []
+    cell_w = rect[2] - rect[0]
+    for ln in lines:
+        ss = ln["segs"]
+        rtl = sum(1 for s in ss if s.rtl) > len(ss) / 2.0
+        ss.sort(key=lambda s: -s.x1 if rtl else s.x0)
+        runs: list[RunSpec] = []
+        for i, s in enumerate(ss):
+            if i and s.runs:
+                runs.append(RunSpec(text=" ", font=s.runs[0].font, size=s.runs[0].size))
+            runs.extend(s.runs)
+        left = min(s.x0 for s in ss)
+        right = max(s.x1 for s in ss)
+        lg = left - rect[0]
+        rg = rect[2] - right
+        align = None
+        if cell_w > 0 and lg > 6 and rg > 6 and abs(lg - rg) < 0.12 * cell_w:
+            align = "center"
+        elif not rtl and lg > 8 and rg < lg * 0.4:
+            align = "right"
+        paras.append(ParaSpec(runs=runs, rtl=rtl, align=align))
+    return paras
+
+
+def make_table_spec(
+    cell_rects: list[tuple[float, float, float, float]],
+    segs: list[TextSeg],
+    free: set[int],
+) -> tuple[TableSpec | None, set[int]]:
+    """
+    Build a TableSpec from cell rectangles (points). Text segments (by index in
+    `free`) whose centre lies in a cell are moved into that cell; their indices
+    are returned so the caller can stop drawing them as free-floating text.
+    """
+    rects = [r for r in cell_rects if r[2] - r[0] > 1 and r[3] - r[1] > 1]
+    if not rects:
+        return None, set()
+    xs = _cluster_values([r[0] for r in rects] + [r[2] for r in rects], 2.0)
+    ys = _cluster_values([r[1] for r in rects] + [r[3] for r in rects], 2.0)
+    if len(xs) < 2 or len(ys) < 2:
+        return None, set()
+
+    occupied: set[tuple[int, int]] = set()
+    cells: list[CellSpec] = []
+    for rect in sorted(rects, key=lambda r: (r[1], r[0])):
+        c0, c1 = _nearest_index(xs, rect[0]), _nearest_index(xs, rect[2])
+        r0, r1 = _nearest_index(ys, rect[1]), _nearest_index(ys, rect[3])
+        if c1 <= c0 or r1 <= r0:
+            continue
+        pos = {(i, j) for i in range(r0, r1) for j in range(c0, c1)}
+        if pos & occupied:
+            continue
+        occupied |= pos
+        cells.append(CellSpec(r0=r0, c0=c0, rs=r1 - r0, cs=c1 - c0, rect=tuple(rect)))
+    if not cells:
+        return None, set()
+
+    used: set[int] = set()
+    for si in sorted(free):
+        s = segs[si]
+        cx, cy = (s.x0 + s.x1) / 2.0, (s.y0 + s.y1) / 2.0
+        for cell in cells:
+            x0, y0, x1, y1 = cell.rect
+            if x0 - 1 <= cx <= x1 + 1 and y0 - 1 <= cy <= y1 + 1:
+                cell.segs.append(s)
+                used.add(si)
+                break
+    for cell in cells:
+        cell.paras = _segs_to_paras(cell.segs, cell.rect)
+
+    spec = TableSpec(
+        x=xs[0], y=ys[0],
+        col_widths=[max(xs[i + 1] - xs[i], 2.0) for i in range(len(xs) - 1)],
+        row_heights=[max(ys[i + 1] - ys[i], 4.0) for i in range(len(ys) - 1)],
+        cells=cells,
+    )
+    return spec, used
+
+
+# --------------------------------------------------------------------------- #
+# Word writer
+# --------------------------------------------------------------------------- #
+
+EMU_PER_PT = 12700
+LINE_FACTOR = 1.2        # exact line height as a multiple of the font size
+BASELINE_FRAC = 0.80     # baseline position inside an exact-height line
+
+
+def _tw(points: float) -> int:
+    return int(round(points * 20))
+
+
+def _el(tag: str, attrs: dict | None = None, text: str | None = None):
+    element = OxmlElement(tag)
+    for key, value in (attrs or {}).items():
+        element.set(qn(key), str(value))
+    if text is not None:
+        element.text = text
+    return element
+
+
+def _build_run(run: RunSpec):
+    r = _el("w:r")
+    rPr = _el("w:rPr")
+    rPr.append(_el("w:rFonts", {"w:ascii": run.font, "w:hAnsi": run.font,
+                                "w:cs": run.font, "w:eastAsia": run.font}))
+    if run.bold:
+        rPr.append(_el("w:b"))
+        rPr.append(_el("w:bCs"))
+    if run.italic:
+        rPr.append(_el("w:i"))
+        rPr.append(_el("w:iCs"))
+    rPr.append(_el("w:color", {"w:val": run.color}))
+    if run.spacing:
+        rPr.append(_el("w:spacing", {"w:val": run.spacing}))
+    half_points = max(2, int(round(run.size * 2)))
+    rPr.append(_el("w:sz", {"w:val": half_points}))
+    rPr.append(_el("w:szCs", {"w:val": half_points}))
+    if _contains_arabic(run.text):
+        rPr.append(_el("w:rtl"))
+    r.append(rPr)
+    t = _el("w:t", text=_clean_xml_text(run.text))
+    t.set(qn("xml:space"), "preserve")
+    r.append(t)
+    return r
+
+
+class LayoutDocBuilder:
+    """Builds a .docx where every PDF page is one Word section."""
+
+    def __init__(self) -> None:
+        self.doc = Document()
+        self._pages = 0
+        self._shape_id = 100
+
+    # -- helpers ---------------------------------------------------------- #
+    @staticmethod
+    def _prepare_section(section, width_pt: float, height_pt: float) -> None:
+        section.page_width = Emu(int(round(width_pt * EMU_PER_PT)))
+        section.page_height = Emu(int(round(height_pt * EMU_PER_PT)))
+        section.left_margin = section.right_margin = Emu(0)
+        section.top_margin = section.bottom_margin = Emu(0)
+        section.header_distance = section.footer_distance = Emu(0)
+        section.gutter = Emu(0)
+
+    @staticmethod
+    def _tiny_paragraph_props(paragraph) -> None:
+        pPr = _el("w:pPr")
+        pPr.append(_el("w:spacing", {"w:before": 0, "w:after": 0, "w:line": 20, "w:lineRule": "exact"}))
+        paragraph._p.insert(0, pPr)
+
+    def _add_tiny_paragraph(self):
+        p = self.doc.add_paragraph()
+        self._tiny_paragraph_props(p)
+        return p
+
+    def _insert_block(self, element) -> None:
+        """Insert a block-level element (table) before the body's section properties."""
+        body = self.doc.element.body
+        sect = body.find(qn("w:sectPr"))
+        if sect is not None:
+            sect.addprevious(element)
+        else:
+            body.append(element)
+
+    def _picture_drawing(self, rid: str, pic: PictureSpec, page_no: int, idx: int):
+        cx = max(1, int(round(pic.w * EMU_PER_PT)))
+        cy = max(1, int(round(pic.h * EMU_PER_PT)))
+        ox = int(round(max(0.0, pic.x) * EMU_PER_PT))
+        oy = int(round(max(0.0, pic.y) * EMU_PER_PT))
+        self._shape_id += 1
+        sid = self._shape_id
+        xml = (
+            f'<w:drawing {nsdecls("w", "wp", "a", "pic", "r")}>'
+            f'<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{1000 + idx}" '
+            f'behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1">'
+            f'<wp:simplePos x="0" y="0"/>'
+            f'<wp:positionH relativeFrom="page"><wp:posOffset>{ox}</wp:posOffset></wp:positionH>'
+            f'<wp:positionV relativeFrom="page"><wp:posOffset>{oy}</wp:posOffset></wp:positionV>'
+            f'<wp:extent cx="{cx}" cy="{cy}"/>'
+            f'<wp:effectExtent l="0" t="0" r="0" b="0"/>'
+            f'<wp:wrapNone/>'
+            f'<wp:docPr id="{sid}" name="Picture p{page_no}-{idx + 1}"/>'
+            f'<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>'
+            f'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            f'<pic:pic><pic:nvPicPr><pic:cNvPr id="{sid}" name="pic{page_no}_{idx + 1}"/><pic:cNvPicPr/></pic:nvPicPr>'
+            f'<pic:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
+            f'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+            f'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
+            f'</a:graphicData></a:graphic></wp:anchor></w:drawing>'
+        )
+        return parse_xml(xml)
+
+    # -- text frames ------------------------------------------------------ #
+    def _add_text_frame(self, seg: TextSeg, page_w: float, page_h: float) -> None:
+        runs = [r for r in seg.runs if r.text]
+        if not runs:
+            return
+        size = max(r.size for r in runs)
+        line_h = size * LINE_FACTOR
+
+        bbox_w = max(seg.x1 - seg.x0, 1.0)
+        measured = 0.0
+        for r in runs:
+            w = _measure_text_pt(r.text, r.font, r.size, r.bold, r.italic)
+            measured += (w if w is not None else 0.0) + r.spacing / 20.0 * len(r.text)
+        frame_w = min(max(bbox_w, measured) * 1.30 + 12.0, page_w)
+
+        baseline = seg.baseline if seg.baseline is not None else seg.y1 - 0.2 * (seg.y1 - seg.y0)
+        top = baseline - BASELINE_FRAC * line_h
+        left = (seg.x1 + 2.0 - frame_w) if seg.rtl else (seg.x0 - 1.0)
+        left = max(0.0, min(left, page_w - 1.0))
+        top = max(0.0, min(top, page_h - 1.0))
+
+        p = self.doc.add_paragraph()
+        pPr = _el("w:pPr")
+        pPr.append(_el("w:framePr", {
+            "w:w": _tw(frame_w), "w:h": _tw(line_h), "w:hRule": "exact",
+            "w:wrap": "around", "w:vAnchor": "page", "w:hAnchor": "page",
+            "w:x": _tw(left), "w:y": _tw(top),
+        }))
+        if seg.rtl:
+            pPr.append(_el("w:bidi"))
+        pPr.append(_el("w:spacing", {"w:before": 0, "w:after": 0,
+                                     "w:line": _tw(line_h), "w:lineRule": "exact"}))
+        p._p.insert(0, pPr)
+        for r in runs:
+            p._p.append(_build_run(r))
+
+    # -- rules (lines) ---------------------------------------------------- #
+    def _add_rule_frame(self, rule: RuleSpec, page_w: float, page_h: float) -> None:
+        horizontal = abs(rule.y1 - rule.y0) <= abs(rule.x1 - rule.x0)
+        border_sz = max(2, min(96, int(round(rule.width * 8))))
+        border_attrs = {"w:val": "single", "w:sz": border_sz, "w:space": 0, "w:color": rule.color}
+        pBdr = _el("w:pBdr")
+        if horizontal:
+            length = abs(rule.x1 - rule.x0)
+            x = min(rule.x0, rule.x1)
+            y = (rule.y0 + rule.y1) / 2.0 - 1.0
+            frame = {"w:w": _tw(length), "w:h": _tw(1.0), "w:hRule": "exact"}
+            line_h = 1.0
+            pBdr.append(_el("w:bottom", border_attrs))
+        else:
+            length = abs(rule.y1 - rule.y0)
+            x = (rule.x0 + rule.x1) / 2.0
+            y = min(rule.y0, rule.y1)
+            frame = {"w:w": _tw(2.0), "w:h": _tw(length), "w:hRule": "exact"}
+            line_h = length
+            pBdr.append(_el("w:left", border_attrs))
+        frame.update({"w:wrap": "around", "w:vAnchor": "page", "w:hAnchor": "page",
+                      "w:x": _tw(max(0.0, min(x, page_w))), "w:y": _tw(max(0.0, min(y, page_h)))})
+        p = self.doc.add_paragraph()
+        pPr = _el("w:pPr")
+        pPr.append(_el("w:framePr", frame))
+        pPr.append(pBdr)
+        pPr.append(_el("w:spacing", {"w:before": 0, "w:after": 0,
+                                     "w:line": max(20, _tw(line_h)), "w:lineRule": "exact"}))
+        mark = _el("w:rPr")
+        mark.append(_el("w:sz", {"w:val": 2}))
+        pPr.append(mark)
+        p._p.insert(0, pPr)
+
+    # -- tables ----------------------------------------------------------- #
+    @staticmethod
+    def _cell_paragraph(para: ParaSpec | None):
+        p = _el("w:p")
+        pPr = _el("w:pPr")
+        if para is not None and para.rtl:
+            pPr.append(_el("w:bidi"))
+        pPr.append(_el("w:spacing", {"w:before": 0, "w:after": 0, "w:line": 240, "w:lineRule": "auto"}))
+        if para is not None and para.align:
+            pPr.append(_el("w:jc", {"w:val": para.align}))
+        runs = [r for r in (para.runs if para else []) if r.text]
+        mark_size = max((r.size for r in runs), default=2.0)
+        mark = _el("w:rPr")
+        mark.append(_el("w:sz", {"w:val": max(2, int(round(mark_size * 2)))}))
+        pPr.append(mark)
+        p.append(pPr)
+        for r in runs:
+            p.append(_build_run(r))
+        return p
+
+    def _build_table(self, t: TableSpec):
+        ncols, nrows = len(t.col_widths), len(t.row_heights)
+        tbl = _el("w:tbl")
+        tblPr = _el("w:tblPr")
+        tblPr.append(_el("w:tblpPr", {
+            "w:leftFromText": 0, "w:rightFromText": 0, "w:topFromText": 0, "w:bottomFromText": 0,
+            "w:vertAnchor": "page", "w:horzAnchor": "page",
+            "w:tblpX": _tw(t.x), "w:tblpY": _tw(t.y),
+        }))
+        tblPr.append(_el("w:tblOverlap", {"w:val": "overlap"}))
+        tblPr.append(_el("w:tblW", {"w:w": _tw(sum(t.col_widths)), "w:type": "dxa"}))
+        borders = _el("w:tblBorders")
+        border_sz = max(2, min(24, int(round(t.border_pt * 8))))
+        for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            borders.append(_el(f"w:{side}", {"w:val": "single", "w:sz": border_sz,
+                                             "w:space": 0, "w:color": t.border_color}))
+        tblPr.append(borders)
+        tblPr.append(_el("w:tblLayout", {"w:type": "fixed"}))
+        mar = _el("w:tblCellMar")
+        mar.append(_el("w:top", {"w:w": 20, "w:type": "dxa"}))
+        mar.append(_el("w:left", {"w:w": 70, "w:type": "dxa"}))
+        mar.append(_el("w:bottom", {"w:w": 20, "w:type": "dxa"}))
+        mar.append(_el("w:right", {"w:w": 70, "w:type": "dxa"}))
+        tblPr.append(mar)
+        tbl.append(tblPr)
+
+        grid = _el("w:tblGrid")
+        for w in t.col_widths:
+            grid.append(_el("w:gridCol", {"w:w": _tw(w)}))
+        tbl.append(grid)
+
+        # occupancy grid: ("start"|"cont", cell)
+        occ: list[list[tuple[str, CellSpec] | None]] = [[None] * ncols for _ in range(nrows)]
+        for cell in t.cells:
+            for i in range(cell.r0, min(cell.r0 + cell.rs, nrows)):
+                for j in range(cell.c0, min(cell.c0 + cell.cs, ncols)):
+                    occ[i][j] = ("start" if (i == cell.r0 and j == cell.c0)
+                                 else "cont", cell)
+
+        for r in range(nrows):
+            tr = _el("w:tr")
+            trPr = _el("w:trPr")
+            trPr.append(_el("w:cantSplit"))
+            trPr.append(_el("w:trHeight", {"w:val": _tw(t.row_heights[r]), "w:hRule": "atLeast"}))
+            tr.append(trPr)
+            c = 0
+            while c < ncols:
+                entry = occ[r][c]
+                tc = _el("w:tc")
+                tcPr = _el("w:tcPr")
+                if entry is None:
+                    tcPr.append(_el("w:tcW", {"w:w": _tw(t.col_widths[c]), "w:type": "dxa"}))
+                    tc.append(tcPr)
+                    tc.append(self._cell_paragraph(None))
+                    tr.append(tc)
+                    c += 1
+                    continue
+                kind, cell = entry
+                span = max(1, min(cell.cs, ncols - cell.c0))
+                width = sum(t.col_widths[cell.c0:cell.c0 + span])
+                tcPr.append(_el("w:tcW", {"w:w": _tw(width), "w:type": "dxa"}))
+                if span > 1:
+                    tcPr.append(_el("w:gridSpan", {"w:val": span}))
+                if cell.rs > 1:
+                    if r == cell.r0:
+                        tcPr.append(_el("w:vMerge", {"w:val": "restart"}))
+                    else:
+                        tcPr.append(_el("w:vMerge"))
+                tcPr.append(_el("w:vAlign", {"w:val": "center"}))
+                tc.append(tcPr)
+                if r == cell.r0 and cell.paras:
+                    for para in cell.paras:
+                        tc.append(self._cell_paragraph(para))
+                else:
+                    tc.append(self._cell_paragraph(None))
+                tr.append(tc)
+                c += span
+            tbl.append(tr)
+        return tbl
+
+    # -- public API ------------------------------------------------------- #
+    def add_page(self, page: PageModel) -> None:
+        if self._pages == 0:
+            section = self.doc.sections[0]
+        else:
+            section = self.doc.add_section(WD_SECTION.NEW_PAGE)
+        self._pages += 1
+        self._prepare_section(section, page.width, page.height)
+
+        # Paragraph that carries the (small) floating pictures.
+        anchor_p = self._add_tiny_paragraph()
+        for idx, pic in enumerate(page.pictures):
+            rid, _ = self.doc.part.get_or_add_image(io.BytesIO(pic.data))
+            run = anchor_p.add_run()
+            run._r.append(self._picture_drawing(rid, pic, self._pages, idx))
+
+        for rule in page.rules:
+            self._add_rule_frame(rule, page.width, page.height)
+
+        for table in page.tables:
+            self._insert_block(self._build_table(table))
+            self._add_tiny_paragraph()   # keeps consecutive tables from merging
+
+        for seg in page.segs:
+            self._add_text_frame(seg, page.width, page.height)
+
+        self._add_tiny_paragraph()       # paragraph the text frames anchor to
+
+    def save(self, path: str) -> None:
+        self.doc.core_properties.title = "Converted by " + APP_NAME
+        self.doc.save(path)
+
+
+# --------------------------------------------------------------------------- #
+# Picture helpers
+# --------------------------------------------------------------------------- #
+
+
+def _encode_picture(img: Image.Image, jpeg_quality: int = 82) -> tuple[bytes, str]:
+    """
+    Encode a picture as small as possible: JPEG for opaque photos, palette PNG
+    with transparency for handwriting / drawings.
+    """
+    has_alpha = False
+    if img.mode == "RGBA":
+        alpha = np.asarray(img)[..., 3]
+        has_alpha = bool(alpha.min() < 250)
+
+    if not has_alpha:
+        rgb = img.convert("RGB")
+        jbuf = io.BytesIO()
+        rgb.save(jbuf, "JPEG", quality=jpeg_quality, optimize=True)
+        jpg = jbuf.getvalue()
+        pbuf = io.BytesIO()
+        rgb.save(pbuf, "PNG", optimize=True)
+        png = pbuf.getvalue()
+        return (jpg, "jpeg") if len(jpg) <= len(png) else (png, "png")
+
+    rgba = img.convert("RGBA")
+    try:
+        quant = rgba.quantize(colors=96, method=Image.Quantize.FASTOCTREE)
+        qbuf = io.BytesIO()
+        quant.save(qbuf, "PNG", optimize=True)
+        data = qbuf.getvalue()
+    except Exception:
+        data = b""
+    fbuf = io.BytesIO()
+    rgba.save(fbuf, "PNG", optimize=True)
+    full = fbuf.getvalue()
+    if data and len(data) < len(full):
+        return data, "png"
+    return full, "png"
+
+
+def _render_page(page: pymupdf.Page, dpi: int) -> Image.Image:
+    matrix = pymupdf.Matrix(dpi / 72.0, dpi / 72.0)
+    pix = page.get_pixmap(matrix=matrix, colorspace=pymupdf.csRGB, alpha=False)
+    return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+
+# --------------------------------------------------------------------------- #
+# Scans: ink mask, ruled-table detection, handwriting pictures
+# --------------------------------------------------------------------------- #
+
+
+def _ink_mask(gray: np.ndarray, dpi: int) -> np.ndarray:
+    block = max(15, int(dpi / 10) | 1)
+    return cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, block, 12
+    )
+
+
+def _run_centers(flags: np.ndarray, min_gap: float) -> list[float]:
+    """Centres of consecutive True runs, merging runs closer than min_gap."""
+    centers: list[float] = []
+    start = None
+    for i, v in enumerate(flags):
+        if v and start is None:
+            start = i
+        elif not v and start is not None:
+            centers.append((start + i - 1) / 2.0)
+            start = None
+    if start is not None:
+        centers.append((start + len(flags) - 1) / 2.0)
+    merged: list[float] = []
+    for c in centers:
+        if merged and c - merged[-1] < min_gap:
+            merged[-1] = (merged[-1] + c) / 2.0
+        else:
+            merged.append(c)
+    return merged
+
+
+def detect_scan_tables(bw: np.ndarray, dpi: int) -> tuple[list[dict], np.ndarray]:
+    """
+    Find ruled tables in a scan. Returns ([{'xs': [...px], 'ys': [...px]}], line_mask)
+    where line_mask marks the table ruling so it can be removed from OCR/handwriting.
+    """
+    height, width = bw.shape
+    hk = cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, int(dpi * 0.30)), 1))
+    vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(20, int(dpi * 0.20))))
+    horiz = cv2.morphologyEx(bw, cv2.MORPH_OPEN, hk)
+    vert = cv2.morphologyEx(bw, cv2.MORPH_OPEN, vk)
+    lines = cv2.bitwise_or(horiz, vert)
+    grid = cv2.dilate(lines, np.ones((7, 7), np.uint8))
+    contours, _ = cv2.findContours(grid, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    line_mask = np.zeros_like(bw)
+    tables: list[dict] = []
+    min_gap = max(6, int(dpi * 0.05))
+    for cnt in contours:
+        x, y, w, h = cv2.boundingRect(cnt)
+        if w < dpi * 0.8 or h < dpi * 0.25:
+            continue
+        hz = horiz[y:y + h, x:x + w] > 0
+        vt = vert[y:y + h, x:x + w] > 0
+        ys = [y + c for c in _run_centers(hz.sum(axis=1) >= 0.30 * w, min_gap)]
+        xs = [x + c for c in _run_centers(vt.sum(axis=0) >= 0.30 * h, min_gap)]
+        if len(xs) < 2 or len(ys) < 2 or (len(xs) - 1) * (len(ys) - 1) < 2:
+            continue
+        tables.append({"xs": xs, "ys": ys})
+        line_mask[y:y + h, x:x + w] = lines[y:y + h, x:x + w]
+    if tables:
+        line_mask = cv2.dilate(line_mask, np.ones((5, 5), np.uint8))
+    return tables, line_mask
+
+
+def extract_residual_pictures(
+    img: Image.Image,
+    bw: np.ndarray,
+    line_mask: np.ndarray,
+    word_boxes: list[tuple[int, int, int, int]],
+    dpi: int,
+    pic_dpi: int,
+) -> list[PictureSpec]:
+    """
+    Everything that is ink but is neither recognised text nor table ruling
+    (handwriting, signatures, stamps, logos) becomes a small transparent picture.
+    """
+    height, width = bw.shape
+    resid = bw.copy()
+    if line_mask is not None and line_mask.any():
+        resid[line_mask > 0] = 0
+    for (x0, y0, x1, y1) in word_boxes:
+        resid[max(0, y0 - 3):y1 + 3, max(0, x0 - 3):x1 + 3] = 0
+    margin = max(2, int(width * 0.004))
+    resid[:margin, :] = 0
+    resid[-margin:, :] = 0
+    resid[:, :margin] = 0
+    resid[:, -margin:] = 0
+    resid = cv2.morphologyEx(resid, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+
+    k = max(9, int(dpi * 0.06))
+    merged = cv2.dilate(resid, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    contours, _ = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    min_ink = max(40, int(0.0015 * dpi * dpi))
+    scale = 72.0 / dpi
+    resample = min(1.0, pic_dpi / float(dpi))
+    pictures: list[PictureSpec] = []
+    for cnt in contours:
+        x, y, w, h = cv2.boundingRect(cnt)
+        if int((resid[y:y + h, x:x + w] > 0).sum()) < min_ink:
+            continue
+        pad = 4
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1, y1 = min(width, x + w + pad), min(height, y + h + pad)
+        alpha = cv2.dilate(resid[y0:y1, x0:x1], np.ones((3, 3), np.uint8))
+        alpha = cv2.GaussianBlur(alpha, (3, 3), 0)
+        rgb = np.asarray(img.crop((x0, y0, x1, y1)).convert("RGB"))
+        pil = Image.fromarray(np.dstack([rgb, alpha]).astype(np.uint8), "RGBA")
+        if resample < 0.99:
+            nw = max(1, int(pil.width * resample))
+            nh = max(1, int(pil.height * resample))
+            pil = pil.resize((nw, nh), Image.Resampling.LANCZOS)
+        data, ext = _encode_picture(pil)
+        pictures.append(PictureSpec(
+            x=x0 * scale, y=y0 * scale,
+            w=(x1 - x0) * scale, h=(y1 - y0) * scale,
+            data=data, ext=ext,
+        ))
+    return pictures
+
+
+# --------------------------------------------------------------------------- #
+# OCR -> editable segments
+# --------------------------------------------------------------------------- #
+
+_OCR_FONT = "Arial"
+
+
+def _ink_color(img: Image.Image, box: tuple[int, int, int, int]) -> str:
+    """Median colour of the darkest pixels of a box (keeps red stamps red, grey text grey)."""
+    x0, y0, x1, y1 = box
+    arr = np.asarray(img.crop((max(0, x0), max(0, y0), x1, y1)).convert("RGB")).reshape(-1, 3)
+    if len(arr) == 0:
+        return "000000"
+    lum = arr.mean(axis=1)
+    dark = arr[lum <= np.percentile(lum, 12)]
+    r, g, b = (int(v) for v in np.median(dark, axis=0))
+    return f"{r:02X}{g:02X}{b:02X}"
+
+
+def _word_width_plausible(text: str, box_w_pt: float, height_pt: float) -> bool:
+    """Reject OCR words whose text is far narrower/wider than the ink box (misreads)."""
+    if _contains_arabic(text):
+        return True
+    est = max(5.0, height_pt / 0.92)
+    measured = _measure_text_pt(text, _OCR_FONT, est, False, False)
+    if not measured or box_w_pt <= 0:
+        return True
+    return 0.45 <= measured / box_w_pt <= 1.9
+
+
+def _word_acceptable(text: str, conf: float, min_conf: float) -> bool:
+    if conf < 0 or conf < min_conf:
+        return False
+    return any(ch.isalnum() for ch in text)
+
+
+def ocr_image_to_segments(
+    img: Image.Image,
+    lang: str,
+    dpi: int,
+    min_conf: float = 60.0,
+    psm: int = 3,
+    mask: np.ndarray | None = None,
+    split_xs: list[float] | None = None,
+) -> tuple[list[TextSeg], list[tuple[int, int, int, int]]]:
+    """
+    OCR a page image and return (segments in PDF points, pixel boxes of accepted words).
+
+    Only words recognised with confidence >= min_conf are returned. Handwriting,
+    stamps and logos normally score low, so they are left for the picture layer
+    instead of being turned into gibberish. `mask` (table ruling) is painted white
+    before OCR; `split_xs` are vertical table lines that must separate segments.
+    """
+    gray_arr = np.array(ImageOps.grayscale(img))
+    if mask is not None and mask.shape == gray_arr.shape:
+        gray_arr[mask > 0] = 255
+    gray = ImageOps.autocontrast(Image.fromarray(gray_arr), cutoff=1)
+    data = pytesseract.image_to_data(
+        gray, lang=lang,
+        config=f"--psm {psm} -c preserve_interword_spaces=1",
+        output_type=pytesseract.Output.DICT,
+    )
+
+    lines: dict[tuple[int, int, int], list[dict]] = {}
+    for i in range(len(data.get("text", []))):
+        txt = (data["text"][i] or "").strip()
+        if not txt:
+            continue
+        try:
+            conf = float(data["conf"][i])
+        except (ValueError, TypeError):
+            conf = -1.0
+        w, h = int(data["width"][i]), int(data["height"][i])
+        if h < 8 or w < 3:
+            continue
+        key = (int(data["block_num"][i]), int(data["par_num"][i]), int(data["line_num"][i]))
+        lines.setdefault(key, []).append({
+            "text": txt, "conf": conf,
+            "left": int(data["left"][i]), "top": int(data["top"][i]),
+            "right": int(data["left"][i]) + w, "bottom": int(data["top"][i]) + h,
+            "h": h,
+            "ok": _word_acceptable(txt, conf, min_conf)
+                  and _word_width_plausible(txt, w * 72.0 / dpi, h * 72.0 / dpi),
+        })
+
+    k = 72.0 / dpi
+    splits = split_xs or []
+    segs: list[TextSeg] = []
+    boxes: list[tuple[int, int, int, int]] = []
+
+    for words in lines.values():
+        words.sort(key=lambda w: w["left"])
+        heights = sorted(w["h"] for w in words)
+        med_h = heights[len(heights) // 2]
+        gap_limit = 1.6 * med_h
+
+        groups: list[list[dict]] = []
+        current: list[dict] = []
+        for w in words:
+            if not w["ok"]:
+                if current:
+                    groups.append(current)
+                    current = []
+                continue
+            if current:
+                prev_right = current[-1]["right"]
+                crosses_rule = any(prev_right - 3 <= x <= w["left"] + 3 for x in splits)
+                if w["left"] - prev_right > gap_limit or crosses_rule:
+                    groups.append(current)
+                    current = []
+            current.append(w)
+        if current:
+            groups.append(current)
+
+        for group in groups:
+            visual_words = [w["text"] for w in group]
+            rtl = _arabic_ratio(" ".join(visual_words)) > 0.5
+            ordered = _rtl_word_order(visual_words) if rtl else visual_words
+            text = " ".join(ordered)
+
+            left = min(w["left"] for w in group)
+            right = max(w["right"] for w in group)
+            top = min(w["top"] for w in group)
+            bottom = max(w["bottom"] for w in group)
+            height_pt = (bottom - top) * k
+            est_size = max(5.0, min(48.0, height_pt / (0.95 if rtl else 0.92)))
+
+            seg_w = (right - left) * k
+            size = est_size
+            if not rtl:
+                measured = _measure_text_pt(text, _OCR_FONT, est_size, False, False)
+                if measured and measured > 0:
+                    fitted = est_size * seg_w / measured
+                    size = max(5.0, min(48.0, max(0.75 * est_size, min(2.0 * est_size, fitted))))
+            size = round(size * 2) / 2.0
+
+            seg = TextSeg(
+                x0=left * k, y0=top * k, x1=right * k, y1=bottom * k,
+                runs=[RunSpec(text=text, font=_OCR_FONT, size=size,
+                              color=_ink_color(img, (left, top, right, bottom)))],
+                rtl=rtl,
+                baseline=(bottom - 0.2 * (bottom - top)) * k,
+            )
+            _apply_width_fit(seg)
+            segs.append(seg)
+            for w in group:
+                boxes.append((w["left"], w["top"], w["right"], w["bottom"]))
+
+    segs.sort(key=lambda s: (round(s.y0 / 4), s.x0))
+    return segs, boxes
+
+
+# --------------------------------------------------------------------------- #
+# Digital PDF pages
+# --------------------------------------------------------------------------- #
+
+
+def _page_is_scan_like(page: pymupdf.Page) -> bool:
+    """True when one picture covers nearly the whole page."""
+    try:
+        infos = page.get_image_info()
+    except Exception:
+        return False
+    page_area = page.rect.width * page.rect.height
+    if page_area <= 0:
+        return False
+    best = 0.0
+    for info in infos:
+        try:
+            r = pymupdf.Rect(info["bbox"]) & page.rect
+            best = max(best, max(r.width, 0.0) * max(r.height, 0.0))
+        except Exception:
+            continue
+    return best / page_area >= 0.80
+
+
+def extract_digital_segments(page: pymupdf.Page) -> list[TextSeg]:
+    """Read real text from a digital PDF page as single-line, styled segments."""
+    data = page.get_text("dict")
+    segs: list[TextSeg] = []
+
+    for block in data.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            dx, dy = line.get("dir", (1.0, 0.0))
+            if abs(dy) > 0.05 or dx < 0.9:
+                continue  # rotated/vertical text stays in the picture layer
+            spans = [s for s in line.get("spans", []) if s.get("text") and s.get("size", 0) >= 2]
+            if not any(s["text"].strip() for s in spans):
+                continue
+
+            line_text = "".join(s["text"] for s in spans)
+            rtl = _arabic_ratio(line_text) > 0.5
+
+            groups: list[list[dict]] = [[spans[0]]]
+            for prev, cur in zip(spans, spans[1:]):
+                pb, cb = prev["bbox"], cur["bbox"]
+                gap = (pb[0] - cb[2]) if rtl else (cb[0] - pb[2])
+                limit = max(2.5 * max(prev["size"], cur["size"]), 18.0)
+                if gap > limit:
+                    groups.append([cur])
+                else:
+                    groups[-1].append(cur)
+
+            for group in groups:
+                while group and not group[0]["text"].strip():
+                    group = group[1:]
+                while group and not group[-1]["text"].strip():
+                    group = group[:-1]
+                if not group:
+                    continue
+
+                visual_arabic = any(_ARABIC_PRES_RE.search(s["text"]) for s in group)
+                runs: list[RunSpec] = []
+                for idx, s in enumerate(group):
+                    text = _fix_ligatures(s["text"])
+                    if visual_arabic:
+                        text = _logical_from_visual(text)
+                    if idx == 0:
+                        text = text.lstrip()
+                    if idx == len(group) - 1:
+                        text = text.rstrip()
+                    if not text:
+                        continue
+                    flags = int(s.get("flags", 0))
+                    font_raw = s.get("font", "")
+                    low = font_raw.lower()
+                    runs.append(RunSpec(
+                        text=text,
+                        font=_map_font(font_raw, arabic=_contains_arabic(text)),
+                        size=max(2.0, round(float(s["size"]) * 2) / 2.0),
+                        bold=bool(flags & 16) or "bold" in low,
+                        italic=bool(flags & 2) or "italic" in low or "oblique" in low,
+                        color=f"{int(s.get('color', 0)) & 0xFFFFFF:06X}",
+                    ))
+                if not runs:
+                    continue
+                if visual_arabic:
+                    runs.reverse()
+
+                x0 = min(s["bbox"][0] for s in group)
+                y0 = min(s["bbox"][1] for s in group)
+                x1 = max(s["bbox"][2] for s in group)
+                y1 = max(s["bbox"][3] for s in group)
+                origin = group[0].get("origin") or (x0, y1)
+                seg = TextSeg(x0=x0, y0=y0, x1=x1, y1=y1, runs=runs, rtl=rtl,
+                              baseline=float(origin[1]))
+                _apply_width_fit(seg)
+                segs.append(seg)
+
+    segs.sort(key=lambda s: (round(s.y0 / 4), s.x0))
+    return segs
+
+
+def find_digital_tables(page: pymupdf.Page) -> list[tuple[tuple, list[tuple]]]:
+    """Return [(table_bbox, [cell_rect, ...]), ...] for ruled tables on a digital page."""
+    result: list[tuple[tuple, list[tuple]]] = []
+    try:
+        found = page.find_tables()
+    except Exception as exc:
+        logger.debug("find_tables failed on page %s: %s", page.number + 1, exc)
+        return result
+    for table in getattr(found, "tables", []) or []:
+        try:
+            if table.row_count < 2 or table.col_count < 2:
+                continue
+            cells = [tuple(float(v) for v in c) for c in table.cells if c]
+            if len(cells) < 2:
+                continue
+            result.append((tuple(float(v) for v in table.bbox), cells))
+        except Exception:
+            continue
+    return result
+
+
+def _color_hex(color, default: str = "000000") -> str:
+    if not color:
+        return default
+    try:
+        r, g, b = (int(round(max(0.0, min(1.0, float(v))) * 255)) for v in list(color)[:3])
+        return f"{r:02X}{g:02X}{b:02X}"
+    except Exception:
+        return default
+
+
+def _merge_rects(rects: list, grow: float = 4.0) -> list:
+    """Merge overlapping / nearly touching rectangles into clusters."""
+    rects = [pymupdf.Rect(r) for r in rects]
+    if len(rects) > 500:
+        union = pymupdf.Rect(rects[0])
+        for r in rects[1:]:
+            union.include_rect(r)
+        return [union]
+    out: list = []
+    while rects:
+        cur = rects.pop()
+        changed = True
+        while changed:
+            changed = False
+            grown = pymupdf.Rect(cur.x0 - grow, cur.y0 - grow, cur.x1 + grow, cur.y1 + grow)
+            for other in rects[:]:
+                if grown.intersects(other):
+                    cur.include_rect(other)
+                    rects.remove(other)
+                    changed = True
+                    grown = pymupdf.Rect(cur.x0 - grow, cur.y0 - grow, cur.x1 + grow, cur.y1 + grow)
+        out.append(cur)
+    return out
+
+
+def collect_digital_graphics(page: pymupdf.Page, table_bboxes: list[tuple]) -> tuple[list[RuleSpec], list]:
+    """
+    Split page graphics into straight rules (kept as native Word borders) and
+    everything else (logos, drawings, photos) which becomes small pictures.
+    Graphics inside tables are skipped: the Word table draws its own borders.
+    """
+    rules: list[RuleSpec] = []
+    rects: list = []
+
+    def inside_table(r) -> bool:
+        for (x0, y0, x1, y1) in table_bboxes:
+            if r.x0 >= x0 - 2 and r.x1 <= x1 + 2 and r.y0 >= y0 - 2 and r.y1 <= y1 + 2:
+                return True
+        return False
+
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        drawings = []
+
+    for d in drawings:
+        r = d.get("rect")
+        if r is None or inside_table(r):
+            continue
+        items = d.get("items", [])
+        fill, color = d.get("fill"), d.get("color")
+        width = float(d.get("width") or 0.5)
+
+        if len(items) == 1 and items[0][0] == "l":
+            p1, p2 = items[0][1], items[0][2]
+            length = max(abs(p2.x - p1.x), abs(p2.y - p1.y))
+            if length >= 6 and (abs(p2.y - p1.y) < 1.0 or abs(p2.x - p1.x) < 1.0):
+                rules.append(RuleSpec(p1.x, p1.y, p2.x, p2.y, max(0.25, width), _color_hex(color)))
+                continue
+        elif (len(items) == 1 and items[0][0] == "re" and fill
+              and (r.width < 1.6 or r.height < 1.6) and max(r.width, r.height) >= 6):
+            if r.width >= r.height:
+                y = (r.y0 + r.y1) / 2.0
+                rules.append(RuleSpec(r.x0, y, r.x1, y, max(0.25, r.height), _color_hex(fill)))
+            else:
+                x = (r.x0 + r.x1) / 2.0
+                rules.append(RuleSpec(x, r.y0, x, r.y1, max(0.25, r.width), _color_hex(fill)))
+            continue
+
+        if r.width < 1 and r.height < 1:
+            continue
+        white_fill = fill is not None and all(float(v) > 0.98 for v in list(fill)[:3])
+        visible_fill = fill is not None and not white_fill
+        if color is None and not visible_fill:
+            continue
+        rects.append(pymupdf.Rect(r))
+
+    try:
+        for info in page.get_image_info():
+            ir = pymupdf.Rect(info["bbox"])
+            if ir.width >= 2 and ir.height >= 2 and not inside_table(ir):
+                rects.append(ir)
+    except Exception:
+        pass
+    return rules, rects
+
+
+def render_cluster_pictures(page: pymupdf.Page, rects: list, pic_dpi: int) -> list[PictureSpec]:
+    """Render each graphics cluster to a small picture (transparent where nothing is drawn)."""
+    pictures: list[PictureSpec] = []
+    zoom = pic_dpi / 72.0
+    page_rect = page.rect
+    for r in rects:
+        clip = pymupdf.Rect(max(r.x0, page_rect.x0), max(r.y0, page_rect.y0),
+                            min(r.x1, page_rect.x1), min(r.y1, page_rect.y1))
+        if clip.width < 2 or clip.height < 2:
+            continue
+        try:
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=True)
+            img = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
+        except Exception as exc:
+            logger.warning("Could not render picture on page %s: %s", page.number + 1, exc)
+            continue
+        if np.asarray(img)[..., 3].max() == 0:
+            continue
+        data, ext = _encode_picture(img)
+        pictures.append(PictureSpec(clip.x0, clip.y0, clip.width, clip.height, data, ext))
+    return pictures
+
+
+def _strip_text_from_page(page: pymupdf.Page, segs: list[TextSeg]) -> bool:
+    """
+    Remove the vector text we re-create as Word text, so it does not also appear
+    inside pictures. Lines, fills, images and vector handwriting are left intact.
+    """
+    try:
+        for s in segs:
+            h = s.y1 - s.y0
+            rect = pymupdf.Rect(s.x0 + 0.3, s.y0 + h * 0.12, s.x1 - 0.3, s.y1 - h * 0.12)
+            if rect.is_empty:
+                continue
+            try:
+                page.add_redact_annot(rect, fill=False, cross_out=False)
+            except TypeError:
+                page.add_redact_annot(rect)
+        try:
+            page.apply_redactions(
+                images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+            )
+        except (TypeError, AttributeError):
+            try:
+                page.apply_redactions(images=0)
+            except TypeError:
+                page.apply_redactions()
+        return True
+    except Exception as exc:
+        logger.warning("Text removal failed on page %s: %s", page.number + 1, exc)
+        return False
+
+
+def build_digital_page(page: pymupdf.Page, config: ConversionConfig) -> PageModel:
+    rect = page.rect
+    raw_tables = find_digital_tables(page)
+    segs = extract_digital_segments(page)
+    free = set(range(len(segs)))
+
+    tables: list[TableSpec] = []
+    kept_bboxes: list[tuple] = []
+    for bbox, cells in raw_tables:
+        spec, used = make_table_spec(cells, segs, free)
+        if spec is not None:
+            tables.append(spec)
+            kept_bboxes.append(bbox)
+            free -= used
+
+    rules, rects = collect_digital_graphics(page, kept_bboxes)
+    if segs:
+        _strip_text_from_page(page, segs)
+    pictures = render_cluster_pictures(page, _merge_rects(rects), min(config.dpi, 150)) if rects else []
+
+    return PageModel(
+        width=rect.width, height=rect.height,
+        segs=[segs[i] for i in sorted(free)],
+        tables=tables, pictures=pictures, rules=rules,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Scanned pages
+# --------------------------------------------------------------------------- #
+
+
+def build_scan_page(page: pymupdf.Page, config: ConversionConfig, ocr_lang: str | None) -> PageModel:
+    rect = page.rect
+    dpi = config.dpi
+    img = _render_page(page, dpi)
+
+    if not ocr_lang or cv2 is None:
+        # Cannot separate text from handwriting: keep the page as one compact picture.
+        data, ext = _encode_picture(img, jpeg_quality=80)
+        return PageModel(width=rect.width, height=rect.height,
+                         pictures=[PictureSpec(0, 0, rect.width, rect.height, data, ext)])
+
+    gray = np.asarray(ImageOps.grayscale(img))
+    bw = _ink_mask(gray, dpi)
+    tables_px, line_mask = detect_scan_tables(bw, dpi)
+    split_xs = [x for t in tables_px for x in t["xs"]]
+
+    segs, boxes = ocr_image_to_segments(
+        img, ocr_lang, dpi, min_conf=config.min_conf,
+        mask=line_mask if tables_px else None, split_xs=split_xs,
+    )
+
+    k = 72.0 / dpi
+    free = set(range(len(segs)))
+    tables: list[TableSpec] = []
+    for t in tables_px:
+        xs, ys = t["xs"], t["ys"]
+        cells = [(xs[c] * k, ys[r] * k, xs[c + 1] * k, ys[r + 1] * k)
+                 for r in range(len(ys) - 1) for c in range(len(xs) - 1)]
+        spec, used = make_table_spec(cells, segs, free)
+        if spec is not None:
+            tables.append(spec)
+            free -= used
+
+    pictures = extract_residual_pictures(img, bw, line_mask, boxes, dpi, min(dpi, 200))
+    return PageModel(
+        width=rect.width, height=rect.height,
+        segs=[segs[i] for i in sorted(free)],
+        tables=tables, pictures=pictures,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Smart Rebuild pipeline
+# --------------------------------------------------------------------------- #
+
+
+def convert_smart_rebuild(
+    config: ConversionConfig,
+    page_indices: list[int],
+    force: str | None = None,
+    status_cb=None,
+) -> None:
+    """force: None (decide per page) | "digital" | "scan"."""
+
+    def say(msg: str) -> None:
+        if status_cb:
+            status_cb(msg)
+
+    active_lang: str | None = None
+    ocr_checked = False
+
+    def ensure_ocr() -> str | None:
+        nonlocal active_lang, ocr_checked
+        if ocr_checked:
+            return active_lang
+        ocr_checked = True
+        tess_exe, tessdata_dir = configure_tesseract()
+        if not tess_exe:
+            say("Tesseract not found: scanned pages will be kept as compact pictures (no editable text).")
+            return None
+        available = get_available_languages(tess_exe, tessdata_dir)
+        active_lang = resolve_ocr_lang(config.ocr_lang, available)
+        if active_lang != config.ocr_lang:
+            say(f"Notice: using OCR language '{active_lang}' (requested '{config.ocr_lang}' not fully available).")
+        if cv2 is None:
+            say("OpenCV not available: table detection for scans is disabled.")
+        return active_lang
+
+    doc = pymupdf.open(config.pdf_path)
+    builder = LayoutDocBuilder()
+    try:
+        total = len(page_indices)
+        for step, idx in enumerate(page_indices, start=1):
+            page = doc[idx]
+            num = idx + 1
+
+            if force == "digital":
+                kind = "digital"
+            elif force == "scan":
+                kind = "scan"
+            elif page.rotation != 0 or _page_is_scan_like(page):
+                kind = "scan"
+            else:
+                has_text = any(
+                    b.get("type") == 0 and any(
+                        sp.get("text", "").strip()
+                        for ln in b.get("lines", []) for sp in ln.get("spans", [])
+                    )
+                    for b in page.get_text("dict").get("blocks", [])
+                )
+                kind = "digital" if has_text else "scan"
+            if kind == "digital" and page.rotation != 0:
+                kind = "scan"  # rotated pages: coordinates are safer to take from pixels
+
+            if kind == "digital":
+                say(f"Page {num} ({step}/{total}): digital text, tables and graphics...")
+                model = build_digital_page(page, config)
+            else:
+                lang = ensure_ocr()
+                say(f"Page {num} ({step}/{total}): scan - OCR, tables and handwriting"
+                    f"{' [' + lang + ']' if lang else ''}...")
+                model = build_scan_page(page, config, lang)
+
+            builder.add_page(model)
+            pic_kb = sum(len(p.data) for p in model.pictures) // 1024
+            say(f"Page {num}: {len(model.tables)} table(s), {len(model.segs)} text block(s), "
+                f"{len(model.rules)} line(s), {len(model.pictures)} picture(s) ({pic_kb} KB)")
+    finally:
+        doc.close()
+
+    builder.save(config.output_docx)
+
+
+# --------------------------------------------------------------------------- #
+# Legacy engines ("Editable Flow" and "OCR Text Only")
+# --------------------------------------------------------------------------- #
+
+
+def page_has_digital_content(page: pymupdf.Page, min_chars: int = 5) -> bool:
+    """Return True if the page has selectable text, form widgets, or native tables."""
+    text = re.sub(r"\s+", " ", page.get_text("text") or "").strip()
+    if len(text) >= min_chars:
+        return True
+    try:
+        if list(page.widgets() or []):
+            return True
+    except Exception:
+        pass
+    try:
+        tables = page.find_tables()
+        if tables and len(tables.tables) > 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def set_rtl_paragraph(paragraph) -> None:
+    """Enable bidirectional / RTL support on a Word paragraph."""
+    pPr = paragraph._p.get_or_add_pPr()
+    if pPr.find(qn("w:bidi")) is None:
+        pPr.append(OxmlElement("w:bidi"))
+
+
+def style_run(run, font_name: str = "Calibri", font_size: int = 11, bold: bool = False) -> None:
+    """Apply consistent Latin and complex-script font attributes to a run."""
+    run.font.name = font_name
+    run.font.size = Pt(font_size)
+    run.bold = bold
+    rPr = run._r.get_or_add_rPr()
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.append(rFonts)
+    rFonts.set(qn("w:ascii"), font_name)
+    rFonts.set(qn("w:hAnsi"), font_name)
+    rFonts.set(qn("w:cs"), font_name)
+
+
+def _configure_page_margins(doc: Document, margin_in: float = 0.65) -> None:
+    """Set balanced page margins so tables and forms have clean breathing room."""
+    for section in doc.sections:
+        section.top_margin = Inches(margin_in)
+        section.bottom_margin = Inches(margin_in)
+        section.left_margin = Inches(margin_in)
+        section.right_margin = Inches(margin_in)
+
+
+def _fallback_pymupdf_page_to_docx(page: pymupdf.Page, word_doc: Document) -> None:
+    """Extract tables, form fields, and text blocks cleanly using PyMuPDF when pdf2docx misses content."""
+    extracted_any = False
+
+    try:
+        found_tables = page.find_tables()
+        for tbl in found_tables.tables:
+            rows = tbl.extract()
+            if not rows:
+                continue
+            max_cols = max(len(r) for r in rows)
+            if max_cols == 0:
+                continue
+            word_tbl = word_doc.add_table(rows=0, cols=max_cols)
+            word_tbl.style = "Table Grid"
+            for r in rows:
+                cells = word_tbl.add_row().cells
+                for c_idx in range(max_cols):
+                    val = (r[c_idx] or "").strip() if c_idx < len(r) else ""
+                    val = re.sub(r"\s*\n\s*", "\n", val)
+                    p = cells[c_idx].paragraphs[0]
+                    if _contains_arabic(val):
+                        set_rtl_paragraph(p)
+                    run = p.add_run(val)
+                    style_run(run, font_name="Calibri", font_size=10)
+                    if val:
+                        extracted_any = True
+            word_doc.add_paragraph()
+    except Exception as exc:
+        logger.debug("Native table extraction skipped/failed on page %s: %s", page.number + 1, exc)
+
+    try:
+        widgets = list(page.widgets() or [])
+        field_lines: list[str] = []
+        for w in widgets:
+            label = (getattr(w, "field_label", None) or getattr(w, "field_name", None) or "").strip()
+            val = str(getattr(w, "field_value", "") or "").strip()
+            if val:
+                line = f"{label}: {val}" if label else val
+                if line not in field_lines:
+                    field_lines.append(line)
+        if field_lines:
+            extracted_any = True
+            for line in field_lines:
+                p = word_doc.add_paragraph()
+                if _contains_arabic(line):
+                    set_rtl_paragraph(p)
+                run = p.add_run(line)
+                style_run(run, font_name="Calibri", font_size=10.5)
+    except Exception as exc:
+        logger.debug("Widget extraction skipped/failed on page %s: %s", page.number + 1, exc)
+
+    blocks = page.get_text("blocks") or []
+    text_blocks = [b for b in blocks if len(b) >= 7 and b[6] == 0]
+    text_blocks.sort(key=lambda b: (round(b[1], 1), round(b[0], 1)))
+
+    for b in text_blocks:
+        raw_block = b[4] or ""
+        cleaned_lines = [line.strip() for line in raw_block.splitlines() if line.strip()]
+        if not cleaned_lines:
+            continue
+        clean = "\n".join(cleaned_lines)
+        extracted_any = True
+        p = word_doc.add_paragraph()
+        if _contains_arabic(clean):
+            set_rtl_paragraph(p)
+        run = p.add_run(clean)
+        style_run(run, font_name="Calibri", font_size=11)
+
+    if not extracted_any:
+        p = word_doc.add_paragraph()
+        run = p.add_run(f"[Page {page.number + 1}: No selectable digital text detected]")
+        style_run(run, font_name="Calibri", font_size=10)
+
+
+def _docx_content_length(docx_path: str) -> int:
+    """Measure non-whitespace character count across paragraphs and table cells."""
+    doc = Document(docx_path)
+    para_chars = sum(len("".join(p.text.split())) for p in doc.paragraphs)
+    table_chars = sum(
+        len("".join(cell.text.split()))
+        for tbl in doc.tables
+        for row in tbl.rows
+        for cell in row.cells
+    )
+    return para_chars + table_chars
+
+
+def _build_pymupdf_fallback_docx(pdf_path: str, target_indices: list[int], output_docx: str) -> None:
+    """Create a DOCX file using PyMuPDF structured extraction for the requested pages."""
+    doc = pymupdf.open(pdf_path)
+    try:
+        fallback_doc = Document()
+        _configure_page_margins(fallback_doc)
+        for i, p_idx in enumerate(target_indices):
+            if i > 0:
+                fallback_doc.add_page_break()
+            _fallback_pymupdf_page_to_docx(doc[p_idx], fallback_doc)
+        fallback_doc.save(output_docx)
+    finally:
+        doc.close()
+
+
+def convert_digital_pdf_to_docx(
+    pdf_path: str,
+    output_docx: str,
+    page_indices: list[int] | None = None,
+    status_cb=None,
+) -> None:
+    """Convert a digital PDF to DOCX via pdf2docx, falling back to PyMuPDF structured extraction."""
+    doc = pymupdf.open(pdf_path)
+    try:
+        total_pages = len(doc)
+        if total_pages == 0:
+            raise ValueError("The PDF file contains no pages.")
+        target_indices = page_indices if page_indices is not None else list(range(total_pages))
+    finally:
+        doc.close()
+
+    if target_indices == list(range(total_pages)):
+        cv = Converter(pdf_path)
+        try:
+            cv.convert(output_docx, start=0, end=None)
+        finally:
+            cv.close()
+
+        if _docx_content_length(output_docx) >= 15:
+            return
+
+        if status_cb:
+            status_cb("pdf2docx output was sparse -> extracting structured text & tables via PyMuPDF...")
+        _build_pymupdf_fallback_docx(pdf_path, target_indices, output_docx)
+        return
+
+    merged = Document()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        for i, page_idx in enumerate(target_indices):
+            part_path = os.path.join(tmp_dir, f"part_{page_idx + 1}.docx")
+            cv = Converter(pdf_path)
+            try:
+                cv.convert(part_path, start=page_idx, end=page_idx + 1)
+            finally:
+                cv.close()
+
+            part_doc = Document(part_path)
+            if i > 0:
+                merged.add_page_break()
+            for element in part_doc.element.body:
+                tag = element.tag.split("}")[-1]
+                if tag != "sectPr":
+                    merged.element.body.append(element)
+
+    merged.save(output_docx)
+
+    if _docx_content_length(output_docx) < 15:
+        if status_cb:
+            status_cb("Subset layout output was sparse -> extracting structured text & tables via PyMuPDF...")
+        _build_pymupdf_fallback_docx(pdf_path, target_indices, output_docx)
+
+
+def preprocess_scan_image(image_path: str) -> Image.Image:
+    """Clean scanned page image before OCR without destroying thin characters."""
+    with Image.open(image_path) as raw:
+        img = ImageOps.grayscale(raw)
+        w, h = img.size
+        if max(w, h) < 1800:
+            img = img.resize((int(w * 1.25), int(h * 1.25)), Image.Resampling.LANCZOS)
+        img = ImageOps.autocontrast(img, cutoff=1)
+        img = img.filter(ImageFilter.SHARPEN)
+        return img.copy()
+
+
+def _extract_ocr_rows(image: Image.Image, lang: str) -> list[list[str]]:
+    """
+    Use Tesseract TSV output to group words into horizontal lines and detect
+    multi-column rows (useful for forms and tables) when separated by wide gaps.
+    """
+    tsv = pytesseract.image_to_data(
+        image, lang=lang, config="--psm 6", output_type=pytesseract.Output.DICT,
+    )
+    words: list[dict] = []
+    for i in range(len(tsv.get("text", []))):
+        txt = (tsv["text"][i] or "").strip()
+        if not txt:
+            continue
+        try:
+            conf = float(tsv["conf"][i])
+        except (ValueError, TypeError):
+            conf = -1.0
+        if conf < 0:
+            continue
+        words.append({
+            "text": txt, "left": int(tsv["left"][i]), "top": int(tsv["top"][i]),
+            "width": int(tsv["width"][i]), "height": int(tsv["height"][i]),
+        })
+
+    if not words:
+        raw_text = pytesseract.image_to_string(image, lang=lang, config="--psm 6")
+        return [[line.strip()] for line in raw_text.splitlines() if line.strip()]
+
+    words.sort(key=lambda w: (w["top"] + w["height"] / 2.0, w["left"]))
+    lines: list[list[dict]] = []
+    for w in words:
+        cy = w["top"] + w["height"] / 2.0
+        placed = False
+        for line_group in lines:
+            ref = line_group[0]
+            ref_cy = ref["top"] + ref["height"] / 2.0
+            tol = max(12.0, 0.6 * min(w["height"], ref["height"]))
+            if abs(cy - ref_cy) <= tol:
+                line_group.append(w)
+                placed = True
+                break
+        if not placed:
+            lines.append([w])
+
+    rows_out: list[list[str]] = []
+    for line_group in lines:
+        line_group.sort(key=lambda w: w["left"])
+        cells: list[str] = []
+        current_tokens: list[str] = [line_group[0]["text"]]
+        prev_right = line_group[0]["left"] + line_group[0]["width"]
+        avg_h = sum(w["height"] for w in line_group) / len(line_group)
+        col_gap_threshold = max(45.0, avg_h * 2.2)
+
+        for w in line_group[1:]:
+            gap = w["left"] - prev_right
+            if gap > col_gap_threshold:
+                cells.append(" ".join(current_tokens).strip())
+                current_tokens = [w["text"]]
+            else:
+                current_tokens.append(w["text"])
+            prev_right = max(prev_right, w["left"] + w["width"])
+
+        if current_tokens:
+            cells.append(" ".join(current_tokens).strip())
+
+        non_empty = [c for c in cells if c]
+        if non_empty:
+            rows_out.append(non_empty)
+
+    return rows_out
+
+
+def convert_scanned_pdf_to_docx(
+    pdf_path: str,
+    output_docx: str,
+    requested_lang: str = "ara+eng",
+    dpi: int = 300,
+    page_indices: list[int] | None = None,
+    status_cb=None,
+) -> None:
+    """Render scanned PDF pages to images, run OCR, and write clean DOCX structure (text only)."""
+    tess_exe, tessdata_dir = configure_tesseract()
+    if not tess_exe:
+        raise RuntimeError(
+            "tesseract.exe was not found. Bundle the 'tesseract' folder or install Tesseract OCR."
+        )
+
+    available_langs = get_available_languages(tess_exe, tessdata_dir)
+    active_lang = resolve_ocr_lang(requested_lang, available_langs)
+    if active_lang != requested_lang and status_cb:
+        status_cb(
+            f"Notice: using language '{active_lang}' (requested '{requested_lang}' not fully available)."
+        )
+
+    doc = pymupdf.open(pdf_path)
+    word_doc = Document()
+    _configure_page_margins(word_doc)
+
+    try:
+        total_pages = len(doc)
+        if total_pages == 0:
+            raise ValueError("The PDF file contains no pages.")
+        target_indices = page_indices if page_indices is not None else list(range(total_pages))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            for step_idx, page_index in enumerate(target_indices):
+                page_num = page_index + 1
+                if status_cb:
+                    status_cb(
+                        f"OCR page {page_num} ({step_idx + 1}/{len(target_indices)}) [{active_lang}]..."
+                    )
+
+                page = doc[page_index]
+                matrix = pymupdf.Matrix(dpi / 72.0, dpi / 72.0)
+                pix = page.get_pixmap(matrix=matrix)
+
+                img_path = os.path.join(tmp_dir, f"page_{page_num}.png")
+                pix.save(img_path)
+
+                processed_img = preprocess_scan_image(img_path)
+                ocr_rows = _extract_ocr_rows(processed_img, lang=active_lang)
+
+                heading = word_doc.add_heading(f"Page {page_num}", level=2)
+                if _contains_arabic(heading.text):
+                    set_rtl_paragraph(heading)
+
+                multi_col_rows = [r for r in ocr_rows if len(r) >= 2]
+                if len(multi_col_rows) >= 2:
+                    max_cols = max(len(r) for r in ocr_rows)
+                    table = word_doc.add_table(rows=0, cols=max_cols)
+                    table.style = "Table Grid"
+                    for r in ocr_rows:
+                        row_cells = table.add_row().cells
+                        for col_i in range(max_cols):
+                            cell_val = r[col_i] if col_i < len(r) else ""
+                            p = row_cells[col_i].paragraphs[0]
+                            if _contains_arabic(cell_val):
+                                set_rtl_paragraph(p)
+                            run = p.add_run(cell_val)
+                            style_run(run, font_name="Calibri", font_size=10)
+                else:
+                    for r in ocr_rows:
+                        line_text = "  |  ".join(r).strip()
+                        if not line_text:
+                            continue
+                        p = word_doc.add_paragraph()
+                        if _contains_arabic(line_text):
+                            set_rtl_paragraph(p)
+                        run = p.add_run(line_text)
+                        style_run(run, font_name="Calibri", font_size=11)
+
+                if step_idx < len(target_indices) - 1:
+                    word_doc.add_page_break()
+    finally:
+        doc.close()
+
+    word_doc.save(output_docx)
+
+
+# --------------------------------------------------------------------------- #
+# Pipeline
+# --------------------------------------------------------------------------- #
+
+
+def run_conversion_pipeline(config: ConversionConfig, status_cb=None) -> str:
+    """Execute the full conversion pipeline and return the saved DOCX path."""
+    if not config.pdf_path or not os.path.isfile(config.pdf_path):
+        raise FileNotFoundError(f"PDF file not found: {config.pdf_path}")
+
+    output_docx = config.output_docx.strip()
+    if not output_docx:
+        raise ValueError("Output .docx path is required.")
+    if not output_docx.lower().endswith(".docx"):
+        output_docx += ".docx"
+    config.output_docx = output_docx
+
+    out_dir = os.path.dirname(os.path.abspath(output_docx))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    doc = pymupdf.open(config.pdf_path)
+    try:
+        page_count = len(doc)
+    finally:
+        doc.close()
+    if page_count == 0:
+        raise ValueError("The PDF file contains no pages.")
+
+    selected_indices = parse_page_indices(config.page_spec, page_count)
+    mode = _MODE_ALIASES.get(config.mode, config.mode)
+
+    if mode == MODE_FLOW:
+        if status_cb:
+            status_cb("Converting with Editable Flow engine (pdf2docx + PyMuPDF fallback)...")
+        convert_digital_pdf_to_docx(config.pdf_path, output_docx, selected_indices, status_cb=status_cb)
+    elif mode == MODE_OCR_TEXT:
+        if status_cb:
+            status_cb("Converting with OCR Text Only engine...")
+        convert_scanned_pdf_to_docx(
+            config.pdf_path, output_docx,
+            requested_lang=config.ocr_lang, dpi=config.dpi,
+            page_indices=selected_indices, status_cb=status_cb,
+        )
+    else:
+        force = {MODE_SMART_DIGITAL: "digital", MODE_SMART_SCAN: "scan"}.get(mode)
+        if status_cb:
+            status_cb("Converting with Smart Rebuild engine (real tables, minimal pictures)...")
+        convert_smart_rebuild(config, selected_indices, force=force, status_cb=status_cb)
+
+    return output_docx
+
+
+# --------------------------------------------------------------------------- #
+# GUI
+# --------------------------------------------------------------------------- #
+
+
+class PdfToWordApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("820x540")
+        self.root.minsize(760, 480)
+
+        self.pdf_path_var = tk.StringVar()
+        self.output_path_var = tk.StringVar()
+        self.mode_var = tk.StringVar(value=MODE_AUTO)
+        self.lang_var = tk.StringVar(value="ara+eng")
+        self.pages_var = tk.StringVar(value="")
+        self.hand_var = tk.StringVar(value=HANDWRITING_KEEP)
+        self.dpi_var = tk.StringVar(value="300")
+        self.status_var = tk.StringVar(value="Ready. Select a PDF file to begin.")
+        self.last_output_path: str | None = None
+
+        self._apply_theme()
+        self._build_ui()
+
+    def _apply_theme(self) -> None:
+        style = ttk.Style(self.root)
+        for theme in ("vista", "xpnative", "clam"):
+            if theme in style.theme_names():
+                style.theme_use(theme)
+                break
+        style.configure("Title.TLabel", font=("Segoe UI", 14, "bold"))
+        style.configure("Status.TLabel", font=("Segoe UI", 9, "bold"))
+        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"))
+
+    def _build_ui(self) -> None:
+        container = ttk.Frame(self.root, padding=16)
+        container.pack(fill="both", expand=True)
+
+        header_frame = ttk.Frame(container)
+        header_frame.pack(fill="x", pady=(0, 10))
+        ttk.Label(header_frame, text=APP_TITLE, style="Title.TLabel").pack(side="left")
+
+        in_frame = ttk.Frame(container)
+        in_frame.pack(fill="x", pady=4)
+        ttk.Label(in_frame, text="Input PDF:", width=14).pack(side="left")
+        ttk.Entry(in_frame, textvariable=self.pdf_path_var, state="readonly").pack(
+            side="left", fill="x", expand=True, padx=(0, 8)
+        )
+        ttk.Button(in_frame, text="Browse PDF", command=self.browse_pdf, width=15).pack(side="left")
+
+        out_frame = ttk.Frame(container)
+        out_frame.pack(fill="x", pady=4)
+        ttk.Label(out_frame, text="Output DOCX:", width=14).pack(side="left")
+        ttk.Entry(out_frame, textvariable=self.output_path_var).pack(
+            side="left", fill="x", expand=True, padx=(0, 8)
+        )
+        ttk.Button(out_frame, text="Save As...", command=self.browse_output, width=15).pack(side="left")
+
+        opt_frame = ttk.Frame(container)
+        opt_frame.pack(fill="x", pady=(8, 2))
+
+        ttk.Label(opt_frame, text="Mode:").pack(side="left")
+        ttk.Combobox(
+            opt_frame, textvariable=self.mode_var, values=ALL_MODES, width=30, state="readonly",
+        ).pack(side="left", padx=(4, 14))
+
+        ttk.Label(opt_frame, text="OCR Lang:").pack(side="left")
+        ttk.Combobox(
+            opt_frame, textvariable=self.lang_var, values=["ara+eng", "ara", "eng"],
+            width=9, state="readonly",
+        ).pack(side="left", padx=(4, 14))
+
+        ttk.Label(opt_frame, text="Pages (optional):").pack(side="left")
+        ttk.Entry(opt_frame, textvariable=self.pages_var, width=12).pack(side="left", padx=(4, 0))
+
+        opt2_frame = ttk.Frame(container)
+        opt2_frame.pack(fill="x", pady=(2, 8))
+
+        ttk.Label(opt2_frame, text="Handwriting:").pack(side="left")
+        ttk.Combobox(
+            opt2_frame, textvariable=self.hand_var,
+            values=[HANDWRITING_KEEP, HANDWRITING_RECOGNIZE], width=36, state="readonly",
+        ).pack(side="left", padx=(4, 14))
+
+        ttk.Label(opt2_frame, text="Scan DPI:").pack(side="left")
+        ttk.Combobox(
+            opt2_frame, textvariable=self.dpi_var, values=["200", "300", "400"],
+            width=6, state="readonly",
+        ).pack(side="left", padx=(4, 0))
+
+        self.progress = ttk.Progressbar(container, mode="indeterminate")
+        self.progress.pack(fill="x", pady=(6, 4))
+
+        ttk.Label(container, textvariable=self.status_var, style="Status.TLabel").pack(
+            anchor="w", pady=(0, 4)
+        )
+
+        self.log_box = scrolledtext.ScrolledText(
+            container, height=9, state="disabled", font=("Consolas", 9), wrap="word",
+        )
+        self.log_box.pack(fill="both", expand=True, pady=(0, 10))
+
+        btn_frame = ttk.Frame(container)
+        btn_frame.pack(fill="x")
+
+        self.open_folder_btn = ttk.Button(
+            btn_frame, text="Open Output Folder", command=self.open_output_folder,
+            state="disabled", width=18,
+        )
+        self.open_folder_btn.pack(side="left")
+
+        self.convert_btn = ttk.Button(
+            btn_frame, text="Convert to Word", command=self.start_conversion,
+            style="Primary.TButton", width=22,
+        )
+        self.convert_btn.pack(side="right")
+
+    def append_log(self, message: str) -> None:
+        logger.info(message)
+        self.status_var.set(message)
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", message + "\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+
+    def update_status(self, message: str) -> None:
+        self.root.after(0, lambda msg=message: self.append_log(msg))
+
+    def browse_pdf(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select PDF File",
+            filetypes=[("PDF Files", "*.pdf"), ("All Files", "*.*")],
+        )
+        if path:
+            self.pdf_path_var.set(path)
+            base, _ = os.path.splitext(path)
+            self.output_path_var.set(f"{base}_converted.docx")
+            self.append_log(f"Selected PDF: {path}")
+
+    def browse_output(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Save Word Document As",
+            defaultextension=".docx",
+            filetypes=[("Word Document", "*.docx")],
+        )
+        if path:
+            if not path.lower().endswith(".docx"):
+                path += ".docx"
+            self.output_path_var.set(path)
+
+    def open_output_folder(self) -> None:
+        target = self.last_output_path or self.output_path_var.get().strip()
+        if not target:
+            return
+        folder = os.path.dirname(os.path.abspath(target))
+        if os.path.isdir(folder):
+            os.startfile(folder)
+
+    def start_conversion(self) -> None:
+        pdf_path = self.pdf_path_var.get().strip()
+        output_path = self.output_path_var.get().strip()
+
+        if not pdf_path or not os.path.isfile(pdf_path):
+            messagebox.showerror("Missing Input", "Please select a valid PDF file first.")
+            return
+
+        if not output_path:
+            messagebox.showerror("Missing Output", "Please specify an output .docx path.")
+            return
+
+        try:
+            dpi = int(self.dpi_var.get())
+        except ValueError:
+            dpi = 300
+
+        config = ConversionConfig(
+            pdf_path=pdf_path,
+            output_docx=output_path,
+            mode=self.mode_var.get(),
+            ocr_lang=self.lang_var.get(),
+            dpi=dpi,
+            page_spec=self.pages_var.get(),
+            min_conf=_HANDWRITING_CONF.get(self.hand_var.get(), 60),
+        )
+
+        self.convert_btn.configure(state="disabled")
+        self.open_folder_btn.configure(state="disabled")
+        self.progress.start(10)
+        self.append_log(f"Starting conversion ({config.mode})...")
+
+        threading.Thread(
+            target=self._run_worker, args=(config,), name="ConversionWorker", daemon=True,
+        ).start()
+
+    def _run_worker(self, config: ConversionConfig) -> None:
+        try:
+            saved_path = run_conversion_pipeline(config, status_cb=self.update_status)
+            self.root.after(0, lambda out=saved_path: self._on_success(out))
+        except Exception as exc:
+            logger.exception("Conversion failed")
+            self.root.after(0, lambda err=str(exc): self._on_error(err))
+
+    def _on_success(self, saved_path: str) -> None:
+        self.last_output_path = saved_path
+        self.progress.stop()
+        self.convert_btn.configure(state="normal")
+        self.open_folder_btn.configure(state="normal")
+        self.append_log(f"Done! Saved to: {saved_path}")
+        messagebox.showinfo("Conversion Complete", f"Word document saved to:\n{saved_path}")
+
+    def _on_error(self, error_msg: str) -> None:
+        self.progress.stop()
+        self.convert_btn.configure(state="normal")
+        self.append_log(f"ERROR: {error_msg}")
+        messagebox.showerror("Conversion Error", error_msg)
+
+
+if __name__ == "__main__":
+    configure_tesseract()
+    root = tk.Tk()
+    app = PdfToWordApp(root)
+    root.mainloop()
