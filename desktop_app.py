@@ -1,25 +1,3 @@
-"""
-TrustWord - PDF to Word converter (desktop app).
-
-v3.0 "Smart Rebuild" engine: real Word tables, minimal pictures.
-
-Instead of putting a full-page picture behind the text (v2), every page is
-rebuilt from native Word objects:
-
-  * TABLES      -> real Word tables (merged cells supported), positioned exactly.
-                   Digital PDFs: found with PyMuPDF. Scans: ruled lines are
-                   detected with OpenCV and the OCR text is poured into the cells.
-  * TEXT        -> real, editable text frames at the original coordinates
-                   (Arabic RTL supported).
-  * RULES       -> horizontal / vertical lines become paragraph borders.
-  * PICTURES    -> only where something cannot be text: handwriting, stamps,
-                   signatures, logos, photos, vector drawings. Each one is a small
-                   cropped picture (transparent PNG for handwriting/drawings,
-                   JPEG for photos), never a full page.
-
-Handwriting is detected as "ink that OCR did not recognise with enough
-confidence" and is kept as pixels instead of being turned into gibberish.
-"""
 from __future__ import annotations
 
 import functools
@@ -2181,12 +2159,72 @@ def run_conversion_pipeline(config: ConversionConfig, status_cb=None) -> str:
 # --------------------------------------------------------------------------- #
 
 
+import time  # noqa: E402  (GUI only: log time stamps)
+
+from PIL import ImageDraw, ImageTk  # noqa: E402  (GUI only: logo drawing / Tk images)
+
+# --- Palette & fonts --------------------------------------------------------- #
+FONT = "Segoe UI"
+MONO = "Consolas"
+NAVY = "#0B1F3A"
+NAVY_SOFT = "#1B3A66"
+ACCENT = "#1F6FEB"
+ACCENT_HOVER = "#1A5FCC"
+ACCENT_DARK = "#154EA8"
+BG = "#EEF1F6"
+CARD = "#FFFFFF"
+BORDER = "#D5DBE5"
+TEXT = "#14213D"
+MUTED = "#64748B"
+OK = "#15803D"
+ERR = "#B91C1C"
+CONSOLE_BG = "#0F172A"
+CONSOLE_FG = "#CBD5E1"
+
+
+def make_logo(size: int = 256) -> Image.Image:
+    """TrustWord logo drawn in code: blue gradient tile, white page, 'W' and a green check badge."""
+    s = size * 4
+    top, bottom = np.array([54, 118, 222]), np.array([22, 62, 138])
+    t = np.linspace(0.0, 1.0, s)[:, None, None]
+    column = top * (1 - t) + bottom * t
+    tile = Image.fromarray(np.repeat(column, s, axis=1).astype(np.uint8), "RGB").convert("RGBA")
+    mask = Image.new("L", (s, s), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, s - 1, s - 1), radius=int(s * 0.22), fill=255)
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    img.paste(tile, (0, 0), mask)
+    d = ImageDraw.Draw(img)
+
+    x0, y0, x1, y1, fold = s * 0.24, s * 0.13, s * 0.76, s * 0.85, s * 0.17
+    d.polygon([(x0, y0), (x1 - fold, y0), (x1, y0 + fold), (x1, y1), (x0, y1)], fill=(255, 255, 255, 255))
+    d.polygon([(x1 - fold, y0), (x1, y0 + fold), (x1 - fold, y0 + fold)], fill=(190, 208, 238, 255))
+
+    pts = [(0.31, 0.34), (0.405, 0.64), (0.50, 0.41), (0.595, 0.64), (0.69, 0.34)]
+    pts = [(s * x, s * y) for x, y in pts]
+    w = int(s * 0.052)
+    ink = (28, 78, 160, 255)
+    d.line(pts, fill=ink, width=w, joint="curve")
+    for px, py in (pts[0], pts[-1]):
+        d.ellipse((px - w / 2, py - w / 2, px + w / 2, py + w / 2), fill=ink)
+
+    cx, cy, r = s * 0.70, s * 0.73, s * 0.165
+    d.ellipse((cx - r - s * 0.018, cy - r - s * 0.018, cx + r + s * 0.018, cy + r + s * 0.018), fill=(255, 255, 255, 255))
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(22, 163, 74, 255))
+    tick = [(cx - r * 0.50, cy + r * 0.02), (cx - r * 0.13, cy + r * 0.38), (cx + r * 0.52, cy - r * 0.32)]
+    d.line(tick, fill=(255, 255, 255, 255), width=int(s * 0.035), joint="curve")
+    for px, py in (tick[0], tick[-1]):
+        rr = s * 0.0175
+        d.ellipse((px - rr, py - rr, px + rr, py + rr), fill=(255, 255, 255, 255))
+    return img.resize((size, size), Image.LANCZOS)
+
+
 class PdfToWordApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("820x540")
-        self.root.minsize(760, 480)
+        self.root.geometry("940x740")
+        self.root.minsize(880, 680)
+        self.root.configure(bg=BG)
 
         self.pdf_path_var = tk.StringVar()
         self.output_path_var = tk.StringVar()
@@ -2198,107 +2236,202 @@ class PdfToWordApp:
         self.status_var = tk.StringVar(value="Ready. Select a PDF file to begin.")
         self.last_output_path: str | None = None
 
+        self._logo_img = ImageTk.PhotoImage(make_logo(56))
+        self._icon_img = ImageTk.PhotoImage(make_logo(64))
+        try:
+            self.root.iconphoto(True, self._icon_img)
+        except tk.TclError:
+            pass
+
         self._apply_theme()
         self._build_ui()
+        self._set_state("idle")
 
+    # ------------------------------------------------------------------ #
+    # Theme
+    # ------------------------------------------------------------------ #
     def _apply_theme(self) -> None:
         style = ttk.Style(self.root)
-        for theme in ("vista", "xpnative", "clam"):
-            if theme in style.theme_names():
-                style.theme_use(theme)
-                break
-        style.configure("Title.TLabel", font=("Segoe UI", 14, "bold"))
-        style.configure("Status.TLabel", font=("Segoe UI", 9, "bold"))
-        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"))
+        style.theme_use("clam")
+        style.configure(".", font=(FONT, 10), background=BG, foreground=TEXT)
+
+        style.configure("Field.TEntry", fieldbackground="#FFFFFF", foreground=TEXT, insertcolor=TEXT,
+                        bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, padding=(9, 7))
+        style.map("Field.TEntry",
+                  fieldbackground=[("readonly", "#F6F8FB")],
+                  foreground=[("readonly", TEXT)],
+                  bordercolor=[("focus", ACCENT)],
+                  lightcolor=[("focus", ACCENT)],
+                  darkcolor=[("focus", ACCENT)])
+
+        style.configure("Field.TCombobox", fieldbackground="#FFFFFF", background="#FFFFFF", foreground=TEXT,
+                        bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, arrowcolor=MUTED,
+                        padding=(9, 6))
+        style.map("Field.TCombobox",
+                  fieldbackground=[("readonly", "#FFFFFF")],
+                  selectbackground=[("readonly", "#FFFFFF")],
+                  selectforeground=[("readonly", TEXT)],
+                  bordercolor=[("focus", ACCENT)],
+                  arrowcolor=[("active", ACCENT)])
+        self.root.option_add("*TCombobox*Listbox.font", (FONT, 10))
+        self.root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+
+        style.configure("Primary.TButton", font=(FONT, 11, "bold"), padding=(26, 12), relief="flat",
+                        background=ACCENT, foreground="#FFFFFF", bordercolor=ACCENT, lightcolor=ACCENT,
+                        darkcolor=ACCENT, focuscolor=ACCENT, focusthickness=0)
+        style.map("Primary.TButton",
+                  background=[("disabled", "#9DB9EC"), ("pressed", ACCENT_DARK), ("active", ACCENT_HOVER)],
+                  bordercolor=[("disabled", "#9DB9EC"), ("pressed", ACCENT_DARK), ("active", ACCENT_HOVER)],
+                  lightcolor=[("disabled", "#9DB9EC"), ("pressed", ACCENT_DARK), ("active", ACCENT_HOVER)],
+                  darkcolor=[("disabled", "#9DB9EC"), ("pressed", ACCENT_DARK), ("active", ACCENT_HOVER)],
+                  foreground=[("disabled", "#EAF1FF")])
+
+        style.configure("Secondary.TButton", font=(FONT, 10), padding=(18, 9), relief="flat",
+                        background="#FFFFFF", foreground=TEXT, bordercolor=BORDER, lightcolor="#FFFFFF",
+                        darkcolor="#FFFFFF", focuscolor="#FFFFFF", focusthickness=0)
+        style.map("Secondary.TButton",
+                  background=[("disabled", "#F1F5F9"), ("pressed", "#E2E8F0"), ("active", "#F1F5F9")],
+                  lightcolor=[("pressed", "#E2E8F0"), ("active", "#F1F5F9")],
+                  darkcolor=[("pressed", "#E2E8F0"), ("active", "#F1F5F9")],
+                  foreground=[("disabled", "#94A3B8")],
+                  bordercolor=[("active", ACCENT)])
+
+        style.configure("Accent.Horizontal.TProgressbar", troughcolor="#E2E8F0", background=ACCENT,
+                        bordercolor="#E2E8F0", lightcolor=ACCENT, darkcolor=ACCENT, thickness=6)
+        style.configure("Console.Vertical.TScrollbar", background="#334155", troughcolor=CONSOLE_BG,
+                        bordercolor=CONSOLE_BG, lightcolor="#334155", darkcolor="#334155",
+                        arrowcolor="#94A3B8", gripcount=0)
+
+    # ------------------------------------------------------------------ #
+    # Layout
+    # ------------------------------------------------------------------ #
+    def _card(self, parent: tk.Widget, title: str, hint: str = "", expand: bool = False) -> tk.Frame:
+        outer = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=BORDER,
+                         highlightcolor=BORDER)
+        outer.pack(fill="both" if expand else "x", expand=expand, pady=(0, 14))
+        head = tk.Frame(outer, bg=CARD)
+        head.pack(fill="x", padx=20, pady=(14, 0))
+        tk.Frame(head, bg=ACCENT, width=4, height=16).pack(side="left", padx=(0, 10))
+        tk.Label(head, text=title, bg=CARD, fg=TEXT, font=(FONT, 11, "bold")).pack(side="left")
+        if hint:
+            tk.Label(head, text=hint, bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=(12, 0))
+        body = tk.Frame(outer, bg=CARD)
+        body.pack(fill="both", expand=True, padx=20, pady=(12, 18))
+        return body
+
+    @staticmethod
+    def _caption(parent: tk.Widget, text: str) -> tk.Label:
+        return tk.Label(parent, text=text, bg=CARD, fg=MUTED, font=(FONT, 8, "bold"), anchor="w")
 
     def _build_ui(self) -> None:
-        container = ttk.Frame(self.root, padding=16)
-        container.pack(fill="both", expand=True)
+        # Header
+        header = tk.Frame(self.root, bg=NAVY)
+        header.pack(fill="x")
+        inner = tk.Frame(header, bg=NAVY)
+        inner.pack(fill="x", padx=30, pady=18)
+        tk.Label(inner, image=self._logo_img, bg=NAVY).pack(side="left")
+        titles = tk.Frame(inner, bg=NAVY)
+        titles.pack(side="left", padx=(16, 0))
+        tk.Label(titles, text=APP_NAME, bg=NAVY, fg="#FFFFFF", font=(FONT, 21, "bold")).pack(anchor="w")
+        tk.Label(titles, text="PDF to Word Converter  ·  tables, text and layout preserved",
+                 bg=NAVY, fg="#9FB3D1", font=(FONT, 10)).pack(anchor="w")
+        tk.Label(inner, text=f"v{APP_VERSION}", bg=NAVY_SOFT, fg="#CFE0FF", font=(FONT, 9, "bold"),
+                 padx=12, pady=4).pack(side="right")
+        tk.Frame(self.root, bg=ACCENT, height=3).pack(fill="x")
 
-        header_frame = ttk.Frame(container)
-        header_frame.pack(fill="x", pady=(0, 10))
-        ttk.Label(header_frame, text=APP_TITLE, style="Title.TLabel").pack(side="left")
+        body = tk.Frame(self.root, bg=BG)
+        body.pack(fill="both", expand=True, padx=30, pady=(22, 20))
 
-        in_frame = ttk.Frame(container)
-        in_frame.pack(fill="x", pady=4)
-        ttk.Label(in_frame, text="Input PDF:", width=14).pack(side="left")
-        ttk.Entry(in_frame, textvariable=self.pdf_path_var, state="readonly").pack(
-            side="left", fill="x", expand=True, padx=(0, 8)
-        )
-        ttk.Button(in_frame, text="Browse PDF", command=self.browse_pdf, width=15).pack(side="left")
-
-        out_frame = ttk.Frame(container)
-        out_frame.pack(fill="x", pady=4)
-        ttk.Label(out_frame, text="Output DOCX:", width=14).pack(side="left")
-        ttk.Entry(out_frame, textvariable=self.output_path_var).pack(
-            side="left", fill="x", expand=True, padx=(0, 8)
-        )
-        ttk.Button(out_frame, text="Save As...", command=self.browse_output, width=15).pack(side="left")
-
-        opt_frame = ttk.Frame(container)
-        opt_frame.pack(fill="x", pady=(8, 2))
-
-        ttk.Label(opt_frame, text="Mode:").pack(side="left")
-        ttk.Combobox(
-            opt_frame, textvariable=self.mode_var, values=ALL_MODES, width=30, state="readonly",
-        ).pack(side="left", padx=(4, 14))
-
-        ttk.Label(opt_frame, text="OCR Lang:").pack(side="left")
-        ttk.Combobox(
-            opt_frame, textvariable=self.lang_var, values=["ara+eng", "ara", "eng"],
-            width=9, state="readonly",
-        ).pack(side="left", padx=(4, 14))
-
-        ttk.Label(opt_frame, text="Pages (optional):").pack(side="left")
-        ttk.Entry(opt_frame, textvariable=self.pages_var, width=12).pack(side="left", padx=(4, 0))
-
-        opt2_frame = ttk.Frame(container)
-        opt2_frame.pack(fill="x", pady=(2, 8))
-
-        ttk.Label(opt2_frame, text="Handwriting:").pack(side="left")
-        ttk.Combobox(
-            opt2_frame, textvariable=self.hand_var,
-            values=[HANDWRITING_KEEP, HANDWRITING_RECOGNIZE], width=36, state="readonly",
-        ).pack(side="left", padx=(4, 14))
-
-        ttk.Label(opt2_frame, text="Scan DPI:").pack(side="left")
-        ttk.Combobox(
-            opt2_frame, textvariable=self.dpi_var, values=["200", "300", "400"],
-            width=6, state="readonly",
-        ).pack(side="left", padx=(4, 0))
-
-        self.progress = ttk.Progressbar(container, mode="indeterminate")
-        self.progress.pack(fill="x", pady=(6, 4))
-
-        ttk.Label(container, textvariable=self.status_var, style="Status.TLabel").pack(
-            anchor="w", pady=(0, 4)
-        )
-
-        self.log_box = scrolledtext.ScrolledText(
-            container, height=9, state="disabled", font=("Consolas", 9), wrap="word",
-        )
-        self.log_box.pack(fill="both", expand=True, pady=(0, 10))
-
-        btn_frame = ttk.Frame(container)
-        btn_frame.pack(fill="x")
-
-        self.open_folder_btn = ttk.Button(
-            btn_frame, text="Open Output Folder", command=self.open_output_folder,
-            state="disabled", width=18,
-        )
+        # Footer (packed first so it always stays visible)
+        footer = tk.Frame(body, bg=BG)
+        footer.pack(side="bottom", fill="x", pady=(4, 0))
+        self.open_folder_btn = ttk.Button(footer, text="Open Output Folder", command=self.open_output_folder,
+                                          state="disabled", style="Secondary.TButton", cursor="hand2")
         self.open_folder_btn.pack(side="left")
-
-        self.convert_btn = ttk.Button(
-            btn_frame, text="Convert to Word", command=self.start_conversion,
-            style="Primary.TButton", width=22,
-        )
+        self.convert_btn = ttk.Button(footer, text="Convert to Word", command=self.start_conversion,
+                                      style="Primary.TButton", cursor="hand2")
         self.convert_btn.pack(side="right")
+
+        # Files
+        files = self._card(body, "Files", "Choose the PDF and where to save the Word document")
+        files.columnconfigure(0, weight=1)
+        self._caption(files, "INPUT PDF").grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Entry(files, textvariable=self.pdf_path_var, state="readonly", style="Field.TEntry").grid(
+            row=1, column=0, sticky="ew", padx=(0, 12), pady=(4, 14))
+        ttk.Button(files, text="Browse PDF", command=self.browse_pdf, style="Secondary.TButton",
+                   cursor="hand2", width=14).grid(row=1, column=1, pady=(4, 14))
+        self._caption(files, "OUTPUT WORD FILE (.DOCX)").grid(row=2, column=0, columnspan=2, sticky="w")
+        ttk.Entry(files, textvariable=self.output_path_var, style="Field.TEntry").grid(
+            row=3, column=0, sticky="ew", padx=(0, 12), pady=(4, 0))
+        ttk.Button(files, text="Save As...", command=self.browse_output, style="Secondary.TButton",
+                   cursor="hand2", width=14).grid(row=3, column=1, pady=(4, 0))
+
+        # Settings
+        settings = self._card(body, "Settings", "Auto mode works for most documents")
+        for col, weight in enumerate((3, 2, 2)):
+            settings.columnconfigure(col, weight=weight, uniform="settings")
+        pad = (0, 16)
+        self._caption(settings, "CONVERSION MODE").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(settings, textvariable=self.mode_var, values=ALL_MODES, state="readonly",
+                     style="Field.TCombobox").grid(row=1, column=0, sticky="ew", padx=pad, pady=(4, 14))
+        self._caption(settings, "OCR LANGUAGE").grid(row=0, column=1, sticky="w")
+        ttk.Combobox(settings, textvariable=self.lang_var, values=["ara+eng", "ara", "eng"], state="readonly",
+                     style="Field.TCombobox").grid(row=1, column=1, sticky="ew", padx=pad, pady=(4, 14))
+        self._caption(settings, "PAGES (OPTIONAL)").grid(row=0, column=2, sticky="w")
+        ttk.Entry(settings, textvariable=self.pages_var, style="Field.TEntry").grid(
+            row=1, column=2, sticky="ew", pady=(4, 14))
+        self._caption(settings, "HANDWRITING").grid(row=2, column=0, sticky="w")
+        ttk.Combobox(settings, textvariable=self.hand_var, values=[HANDWRITING_KEEP, HANDWRITING_RECOGNIZE],
+                     state="readonly", style="Field.TCombobox").grid(row=3, column=0, sticky="ew", padx=pad,
+                                                                     pady=(4, 0))
+        self._caption(settings, "SCAN DPI").grid(row=2, column=1, sticky="w")
+        ttk.Combobox(settings, textvariable=self.dpi_var, values=["200", "300", "400"], state="readonly",
+                     style="Field.TCombobox").grid(row=3, column=1, sticky="ew", padx=pad, pady=(4, 0))
+
+        # Progress + activity log
+        progress_card = self._card(body, "Progress", expand=True)
+        status_row = tk.Frame(progress_card, bg=CARD)
+        status_row.pack(fill="x")
+        self._dot = tk.Canvas(status_row, width=12, height=12, bg=CARD, highlightthickness=0)
+        self._dot_id = self._dot.create_oval(1, 1, 11, 11, fill=MUTED, outline="")
+        self._dot.pack(side="left", padx=(0, 9))
+        tk.Label(status_row, textvariable=self.status_var, bg=CARD, fg=TEXT, font=(FONT, 10, "bold"),
+                 anchor="w", justify="left", wraplength=780).pack(side="left", fill="x", expand=True)
+
+        self.progress = ttk.Progressbar(progress_card, mode="indeterminate",
+                                        style="Accent.Horizontal.TProgressbar")
+        self.progress.pack(fill="x", pady=(10, 12))
+
+        console = tk.Frame(progress_card, bg=CONSOLE_BG, highlightthickness=1, highlightbackground="#1E293B")
+        console.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(console, orient="vertical", style="Console.Vertical.TScrollbar")
+        scroll.pack(side="right", fill="y")
+        self.log_box = tk.Text(console, height=7, state="disabled", font=(MONO, 9), wrap="word",
+                               bg=CONSOLE_BG, fg=CONSOLE_FG, insertbackground=CONSOLE_FG, relief="flat",
+                               borderwidth=0, highlightthickness=0, padx=12, pady=10,
+                               yscrollcommand=scroll.set)
+        self.log_box.pack(side="left", fill="both", expand=True)
+        scroll.configure(command=self.log_box.yview)
+        self.log_box.tag_configure("time", foreground="#64748B")
+        self.log_box.tag_configure("info", foreground=CONSOLE_FG)
+        self.log_box.tag_configure("ok", foreground="#4ADE80")
+        self.log_box.tag_configure("err", foreground="#F87171")
+
+    # ------------------------------------------------------------------ #
+    # Behaviour (unchanged logic)
+    # ------------------------------------------------------------------ #
+    def _set_state(self, state: str) -> None:
+        colors = {"idle": "#94A3B8", "busy": ACCENT, "ok": OK, "err": ERR}
+        self._dot.itemconfigure(self._dot_id, fill=colors.get(state, "#94A3B8"))
 
     def append_log(self, message: str) -> None:
         logger.info(message)
         self.status_var.set(message)
+        tag = "err" if message.startswith("ERROR") else "ok" if message.startswith("Done") else "info"
         self.log_box.configure(state="normal")
-        self.log_box.insert("end", message + "\n")
+        self.log_box.insert("end", time.strftime("%H:%M:%S") + "   ", "time")
+        self.log_box.insert("end", message + "\n", tag)
         self.log_box.see("end")
         self.log_box.configure(state="disabled")
 
@@ -2314,6 +2447,7 @@ class PdfToWordApp:
             self.pdf_path_var.set(path)
             base, _ = os.path.splitext(path)
             self.output_path_var.set(f"{base}_converted.docx")
+            self._set_state("idle")
             self.append_log(f"Selected PDF: {path}")
 
     def browse_output(self) -> None:
@@ -2365,6 +2499,7 @@ class PdfToWordApp:
         self.convert_btn.configure(state="disabled")
         self.open_folder_btn.configure(state="disabled")
         self.progress.start(10)
+        self._set_state("busy")
         self.append_log(f"Starting conversion ({config.mode})...")
 
         threading.Thread(
@@ -2384,18 +2519,30 @@ class PdfToWordApp:
         self.progress.stop()
         self.convert_btn.configure(state="normal")
         self.open_folder_btn.configure(state="normal")
+        self._set_state("ok")
         self.append_log(f"Done! Saved to: {saved_path}")
         messagebox.showinfo("Conversion Complete", f"Word document saved to:\n{saved_path}")
 
     def _on_error(self, error_msg: str) -> None:
         self.progress.stop()
         self.convert_btn.configure(state="normal")
+        self._set_state("err")
         self.append_log(f"ERROR: {error_msg}")
         messagebox.showerror("Conversion Error", error_msg)
 
 
+def _enable_hidpi() -> None:
+    """Crisp text on high-DPI Windows screens (no effect elsewhere)."""
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
     configure_tesseract()
+    _enable_hidpi()
     root = tk.Tk()
     app = PdfToWordApp(root)
     root.mainloop()
