@@ -2218,6 +2218,62 @@ def make_logo(size: int = 256) -> Image.Image:
     return img.resize((size, size), Image.LANCZOS)
 
 
+def make_section_badge(kind: str, size: int = 24) -> Image.Image:
+    """Crisp high-DPI section sign drawn with Pillow for card headers."""
+    s = size * 4
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+
+    pad = int(s * 0.04)
+    d.rounded_rectangle(
+        (pad, pad, s - pad, s - pad),
+        radius=int(s * 0.24),
+        fill=(239, 246, 255, 255),
+        outline=(191, 219, 254, 255),
+        width=max(2, int(s * 0.03)),
+    )
+
+    stroke = max(3, int(s * 0.068))
+    ink = (31, 111, 235, 255)  # ACCENT
+
+    if kind == "files":
+        x0, y0, x1, y1 = s * 0.30, s * 0.23, s * 0.70, s * 0.77
+        fold = s * 0.14
+        poly = [(x0, y0), (x1 - fold, y0), (x1, y0 + fold), (x1, y1), (x0, y1)]
+        d.polygon(poly, fill=(255, 255, 255, 255), outline=ink)
+        d.line(poly + [poly[0]], fill=ink, width=stroke, joint="curve")
+        d.line([(x1 - fold, y0), (x1 - fold, y0 + fold), (x1, y0 + fold)],
+               fill=ink, width=max(2, stroke - 1), joint="miter")
+        for ly in (0.48, 0.62):
+            d.line([(s * 0.38, s * ly), (s * 0.62, s * ly)],
+                   fill=ink, width=max(2, int(s * 0.045)))
+
+    elif kind == "settings":
+        track_w = max(2, int(s * 0.045))
+        knob_r = s * 0.072
+        for y_frac, k_frac in ((0.31, 0.62), (0.50, 0.36), (0.69, 0.68)):
+            y = s * y_frac
+            kx = s * k_frac
+            d.line([(s * 0.26, y), (s * 0.74, y)], fill=(147, 197, 253, 255), width=track_w)
+            d.line([(s * 0.26, y), (kx, y)], fill=ink, width=track_w)
+            d.ellipse((kx - knob_r, y - knob_r, kx + knob_r, y + knob_r),
+                      fill=(255, 255, 255, 255), outline=ink, width=max(2, int(s * 0.055)))
+
+    elif kind == "progress":
+        bar_w = int(s * 0.10)
+        gap = int(s * 0.055)
+        base_y = s * 0.75
+        start_x = s * 0.27
+        for idx, h_frac in enumerate((0.24, 0.39, 0.54)):
+            bx0 = start_x + idx * (bar_w + gap)
+            by0 = base_y - s * h_frac
+            fill_col = (147, 197, 253, 255) if idx == 0 else ink
+            d.rounded_rectangle((bx0, by0, bx0 + bar_w, base_y),
+                                  radius=max(2, int(bar_w * 0.35)), fill=fill_col)
+
+    return img.resize((size, size), Image.LANCZOS)
+
+
 class PdfToWordApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -2238,6 +2294,10 @@ class PdfToWordApp:
 
         self._logo_img = ImageTk.PhotoImage(make_logo(56))
         self._icon_img = ImageTk.PhotoImage(make_logo(64))
+        self._section_icons = {
+            key: ImageTk.PhotoImage(make_section_badge(key, 22))
+            for key in ("files", "settings", "progress")
+        }
         try:
             self.root.iconphoto(True, self._icon_img)
         except tk.TclError:
@@ -2306,13 +2366,14 @@ class PdfToWordApp:
     # ------------------------------------------------------------------ #
     # Layout
     # ------------------------------------------------------------------ #
-    def _card(self, parent: tk.Widget, title: str, hint: str = "", expand: bool = False) -> tk.Frame:
+    def _card(self, parent: tk.Widget, title: str, icon_key: str,
+              hint: str = "", expand: bool = False) -> tk.Frame:
         outer = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=BORDER,
                          highlightcolor=BORDER)
         outer.pack(fill="both" if expand else "x", expand=expand, pady=(0, 14))
         head = tk.Frame(outer, bg=CARD)
         head.pack(fill="x", padx=20, pady=(14, 0))
-        tk.Frame(head, bg=ACCENT, width=4, height=16).pack(side="left", padx=(0, 10))
+        tk.Label(head, image=self._section_icons[icon_key], bg=CARD).pack(side="left", padx=(0, 10))
         tk.Label(head, text=title, bg=CARD, fg=TEXT, font=(FONT, 11, "bold")).pack(side="left")
         if hint:
             tk.Label(head, text=hint, bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=(12, 0))
@@ -2354,7 +2415,7 @@ class PdfToWordApp:
         self.convert_btn.pack(side="right")
 
         # Files
-        files = self._card(body, "Files", "Choose the PDF and where to save the Word document")
+        files = self._card(body, "Files", "files", "Choose the PDF and where to save the Word document")
         files.columnconfigure(0, weight=1)
         self._caption(files, "INPUT PDF").grid(row=0, column=0, columnspan=2, sticky="w")
         ttk.Entry(files, textvariable=self.pdf_path_var, state="readonly", style="Field.TEntry").grid(
@@ -2368,7 +2429,7 @@ class PdfToWordApp:
                    cursor="hand2", width=14).grid(row=3, column=1, pady=(4, 0))
 
         # Settings
-        settings = self._card(body, "Settings", "Auto mode works for most documents")
+        settings = self._card(body, "Settings", "settings", "Auto mode works for most documents")
         for col, weight in enumerate((3, 2, 2)):
             settings.columnconfigure(col, weight=weight, uniform="settings")
         pad = (0, 16)
@@ -2390,7 +2451,7 @@ class PdfToWordApp:
                      style="Field.TCombobox").grid(row=3, column=1, sticky="ew", padx=pad, pady=(4, 0))
 
         # Progress + activity log
-        progress_card = self._card(body, "Progress", expand=True)
+        progress_card = self._card(body, "Progress", "progress", expand=True)
         status_row = tk.Frame(progress_card, bg=CARD)
         status_row.pack(fill="x")
         self._dot = tk.Canvas(status_row, width=12, height=12, bg=CARD, highlightthickness=0)
