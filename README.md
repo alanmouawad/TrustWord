@@ -66,3 +66,7 @@ If you are running the `.py` script directly instead of the compiled `.exe`:
   * Make sure the **`tesseract_stage`** folder is located in the **same directory** as the executable and has not been moved or zipped away.
   * Check that `tesseract.exe` and the `tessdata/` folder (containing `eng.traineddata` and `ara.traineddata`) are inside it. *(If your build checks specifically for a folder named `tesseract`, rename `tesseract_stage` to `tesseract`.)*
 * **Logs location:** Detailed runtime logs are saved automatically to `%LOCALAPPDATA%\TrustWord\logs\trustword.log`.
+
+## License
+
+This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see the [LICENSE](LICENSE) file for details.
