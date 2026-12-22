@@ -1,4 +1,4 @@
-# TrustWord v3.0.0 — PDF to Word Converter
+# TrustWord v3.2.0 — PDF to Word Converter
 
 **TrustWord** is a desktop PDF-to-Word (`.docx`) converter designed to preserve tables, layout, Arabic/English text, and handwriting/stamps.
 
@@ -36,7 +36,7 @@ If you are running the `.py` script directly instead of the compiled `.exe`:
    ```
 3. Run the application from the same folder:
    ```bash
-   python desktop_app_4.py
+   python desktop_app.py
    ```
 
 ---
